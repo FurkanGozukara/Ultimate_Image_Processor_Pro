@@ -1,12 +1,28 @@
-<div align="center">
-
 # Ultimate Image Processing Toolkit by SECourses
 
-**SAM 3.1 concept segmentation · YOLO detection · subject-aware cropping · exact-size resizing · tiling · perceptual duplicate removal — nine tools in one Gradio app.**
+## Installers and APP is shared here with instructions : https://www.patreon.com/posts/120352012
 
-[Patreon post & downloads](https://www.patreon.com/posts/120352012)
+### APP : https://www.patreon.com/posts/120352012
 
-</div>
+- Video Tutorial : Hopefully coming soon
+
+Batch Image Cropping, Zooming Subject, Resizing, Segmenting, Masking, Duplicate Removing APP that utilizes YOLO V26, YOLO Face V12, SAM 2, SAM 3.1 with 1-click installers for Windows, RunPod, SimplePod and Massed Compute (Linux users use this)
+
+---
+
+### 28 July 2026 V1.0
+
+- We have completey remade the app and read below to understand how it works and full features
+- Make a fresh install and read the below carefully please
+- We use latest pre-compiled wheels and Torch 2.13 and CUDA 13
+
+<img width="3295" height="1400" alt="image" src="https://github.com/user-attachments/assets/e7ef1e39-fea5-4b0d-8663-efb9e1915cc0" />
+
+### Windows Requirements
+- Python 3.12.10, FFmpeg, CUDA 13, cuDNN 9.17 or above, Visual Studio Community Edition with all C++ options selected
+  - Don't worry CUDA 13 works with all GPUs - make sure you have updated NVIDIA driver
+  - Follow this requirements tutorial video exactly : https://youtu.be/DrhUHnYfwC0
+  - Follow its updated post with links and screenshots exactly : https://www.patreon.com/SECourses/posts/requirements-written-tutorial-111553210
 
 ---
 
