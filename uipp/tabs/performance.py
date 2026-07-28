@@ -63,7 +63,7 @@ def build(shared: SharedUI) -> None:
             size="lg",
         )
         free_button = gr.Button(
-            "🧹 Release cached VRAM in this process", elem_classes=palette.next(), size="lg"
+            "🧹 Unload models and release VRAM", elem_classes=palette.next(), size="lg"
         )
     report = gr.Markdown(
         "Press **Probe runtime** to import torch in a throw-away subprocess and report "
@@ -96,19 +96,60 @@ def build(shared: SharedUI) -> None:
         api_name="runtime_report",
     )
 
-    def free_vram():
-        from ..runtime import empty_cuda_cache, torch_is_loaded
+    def free_vram(gpu_text: str):
+        from ..runtime import (
+            allocated_vram_mb,
+            reserved_vram_mb,
+            torch_is_loaded,
+        )
 
         if not torch_is_loaded():
             return (
                 "✅ Nothing to release: torch has never been imported in the Gradio "
-                "process, so it holds no CUDA context at all. This is the point of "
-                "subprocess mode."
+                "process, so it holds no CUDA context at all. This is what subprocess "
+                "mode buys you."
             )
-        empty_cuda_cache()
-        return "✅ Released cached VRAM held by this process."
 
-    free_button.click(fn=free_vram, outputs=[report], api_visibility="private")
+        from ..detection.manager import unload_all
+        from ..jobs import other_jobs_running
+
+        if other_jobs_running():
+            return (
+                "⏳ A task is running in this process right now. Its model is left "
+                "alone so the run does not fail — press this again once it finishes."
+            )
+
+        device = (str(gpu_text or "0").split(",")[0] or "0").strip()
+        before_alloc = allocated_vram_mb(device)
+        before_reserved = reserved_vram_mb(device)
+        released = unload_all()
+        after_alloc = allocated_vram_mb(device)
+        after_reserved = reserved_vram_mb(device)
+
+        lines = ["#### Released"]
+        if released:
+            lines += [f"- {name}" for name in released]
+        else:
+            lines.append("- No model was loaded in this process.")
+        lines += [
+            "",
+            f"- Model weights on GPU {device}: **{before_alloc:.0f} MB → {after_alloc:.0f} MB**",
+            f"- Allocator reserve on GPU {device}: **{before_reserved:.0f} MB → "
+            f"{after_reserved:.0f} MB**",
+        ]
+        if after_reserved > 1.0:
+            lines.append(
+                "\nThe remaining reserve is the CUDA context and torch's own buffers, "
+                "which only a process exit returns — that is what subprocess mode does."
+            )
+        return "\n".join(lines)
+
+    free_button.click(
+        fn=free_vram,
+        inputs=[shared.get("gpu_ids")],
+        outputs=[report],
+        api_visibility="private",
+    )
 
 
 def _format_report(info: dict[str, Any]) -> str:

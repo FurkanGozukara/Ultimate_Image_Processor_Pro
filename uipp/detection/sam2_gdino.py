@@ -156,10 +156,11 @@ class Sam2MaskRefiner:
             det.meta["mask_source"] = "sam2"
 
     def unload(self) -> None:
-        self.predictor = None
-        from ..runtime import empty_cuda_cache
+        from ..runtime import release_memory
 
-        empty_cuda_cache()
+        _drop_from_cache(_REFINER_CACHE, self)
+        self.predictor = None
+        release_memory()
 
 
 class Sam2GdinoDetector:
@@ -269,11 +270,13 @@ class Sam2GdinoDetector:
         Sam2MaskRefiner(self.sam2_predictor, self.options).attach(image_rgb, detections)
 
     def unload(self) -> None:
+        from ..runtime import release_memory
+
+        _drop_from_cache(_CACHE, self)
         self.sam2_predictor = None
         self.grounding_model = None
-        from ..runtime import empty_cuda_cache
-
-        empty_cuda_cache()
+        self._transform = None
+        release_memory()
 
 
 class _NullContext:
@@ -304,18 +307,19 @@ def build_sam2_gdino(
         base = replace(base, dtype="float32")
 
     key = base.cache_key()
-    if cache and key in _CACHE:
-        cached = _CACHE[key]
-        cached.options = base
-        return cached
 
     def _note(message: str) -> None:
         if log:
             log(message)
 
     with _BUILD_LOCK:
-        if cache and key in _CACHE:
-            return _CACHE[key]
+        # Drop any pair built with other options before loading this one, so
+        # switching precision or device never keeps two copies on the card.
+        release_detectors(keep=key, log=log)
+        cached = _CACHE.get(key) if cache else None
+        if cached is not None:
+            cached.options = base
+            return cached
 
         _quiet_transformers()
 
@@ -380,14 +384,12 @@ def build_sam2_refiner(
         base = replace(base, dtype="float32")
 
     key = (base.device, base.dtype, base.sam2_checkpoint)
-    cached = _REFINER_CACHE.get(key) if cache else None
-    if cached is not None:
-        cached.options = base
-        return cached
-
     with _BUILD_LOCK:
-        if cache and key in _REFINER_CACHE:
-            return _REFINER_CACHE[key]
+        release_refiners(keep=key, log=log)
+        cached = _REFINER_CACHE.get(key) if cache else None
+        if cached is not None:
+            cached.options = base
+            return cached
 
         from sam2.build_sam import build_sam2
         from sam2.sam2_image_predictor import SAM2ImagePredictor
@@ -407,14 +409,56 @@ def build_sam2_refiner(
         return refiner
 
 
-def clear_cache() -> None:
-    for detector in list(_CACHE.values()) + list(_REFINER_CACHE.values()):
+def _drop_from_cache(cache: dict, obj: Any) -> None:
+    """Forget ``obj`` so an unloaded object can never be handed out again."""
+
+    for key, value in list(cache.items()):
+        if value is obj:
+            cache.pop(key, None)
+
+
+def _release(cache: dict, keep: tuple | None, label: str, log=None) -> list[str]:
+    from . import eviction_allowed
+
+    doomed = [(key, value) for key, value in cache.items() if key != keep]
+    if not doomed or not eviction_allowed():
+        return []
+    for key, _obj in doomed:
+        cache.pop(key, None)
+    released: list[str] = []
+    for key, obj in doomed:
         try:
-            detector.unload()
+            obj.unload()
         except Exception:
             pass
-    _CACHE.clear()
-    _REFINER_CACHE.clear()
-    from ..runtime import empty_cuda_cache
+        # Detector keys carry the compile flag at index 2; refiner keys are
+        # (device, dtype, checkpoint) and are never compiled.
+        if len(key) > 2 and key[2] is True:
+            from ..runtime import reset_compiled_graphs
 
-    empty_cuda_cache()
+            reset_compiled_graphs()
+        released.append(f"{label} [{key[1]} @ {key[0]}]")
+    if log:
+        for name in released:
+            log(f"[models] released {name}")
+    return released
+
+
+def release_detectors(keep: tuple | None = None, *, log=None) -> list[str]:
+    """Unload every cached GroundingDINO + SAM 2.1 pair except ``keep``."""
+
+    return _release(_CACHE, keep, "SAM 2.1 + GroundingDINO", log)
+
+
+def release_refiners(keep: tuple | None = None, *, log=None) -> list[str]:
+    """Unload every cached standalone SAM 2.1 mask refiner except ``keep``."""
+
+    return _release(_REFINER_CACHE, keep, "SAM 2.1 mask refiner", log)
+
+
+def clear_cache() -> None:
+    release_detectors()
+    release_refiners()
+    from ..runtime import release_memory
+
+    release_memory()

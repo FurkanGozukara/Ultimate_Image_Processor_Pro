@@ -12,7 +12,7 @@
 
 Turn a folder of raw photos into a clean, correctly framed, ready-to-train dataset. The nine tabs are designed to feed each other: the output of one is exactly what the next expects to read.
 
-One architectural detail matters more than any single feature: **the Gradio process never imports torch.** Every job runs in a throw-away subprocess that loads the model, does the work and exits, returning 100% of its VRAM, RAM and CUDA context the moment it finishes. A long session never creeps upwards, and the app sits at **zero idle VRAM** between runs.
+One architectural detail matters more than any single feature: **the Gradio process never has to import torch.** Tick *Run every task in a subprocess* on the Performance tab and every job runs in a throw-away process that loads the model, does the work and exits, returning 100% of its VRAM, RAM and CUDA context the moment it finishes. A long session never creeps upwards, and the app sits at **zero idle VRAM** between runs. It ships off, so jobs run in-process by default and keep their models resident for faster repeated runs — turn it on when you would rather have the memory back.
 
 ![Overview of all nine tabs](https://cdn-uploads.huggingface.co/production/uploads/6345bd89fe134dfd7a0dba40/BiQcpm-cFQ3HNhO19HbjE.jpeg)
 
@@ -285,7 +285,9 @@ Set the prefix, the starting number, the zero padding (4 or 5 so files sort corr
 
 Everything on this tab applies to **every** other tab and is saved with your presets. The shipped defaults are already the fastest configuration that still matches the reference model output — you only need this tab to trade quality for memory, or to try `torch.compile`.
 
-- **Run every task in a subprocess** (leave it on) — each run starts a fresh Python process, works, then exits, returning 100% of its VRAM and RAM, CUDA context and all.
+- **Run every task in a subprocess** (off by default, tick it if you want it) — each run starts a fresh Python process, works, then exits, returning 100% of its VRAM and RAM, CUDA context and all. Left off, models stay resident between runs: faster repeated runs, but the VRAM stays held.
+- **Switching model frees the old one first.** Only one model set is ever resident. Change the backend, the precision, the resolution, the GPU or the YOLO class that swaps in the face weights, and the previous model is unloaded — collected out of RAM and released from VRAM — *before* the new one is read from disk, so a switch never has to hold both. Measured on an RTX 5090: SAM 3.1 (1861 MB) → YOLO leaves 262 MB held, and eight switches back and forth drift by 0 MB. The console names what it dropped: `[models] released SAM 3.1 (concept prompts) [bfloat16 @ cuda:0, res 1008]`. If a second task happens to be running when you switch, its model is left alone until the process is quiet again.
+- **Unload models and release VRAM** — the diagnostics button below drops every loaded model on demand and reports the before/after figures, e.g. *model weights 1893 MB → 0 MB, allocator reserve 2670 MB → 0 MB*. What is left after that is the CUDA context itself, which only a process exit returns.
 - **GPU IDs** — comma-separated CUDA indices. With several GPUs the image list is split across them, but each device loads its own copy of the model, so a second GPU only pays for itself on folders of a few hundred images or more. Enter `cpu` to force CPU.
 - **Model precision** — the shipped SAM 3.1 checkpoint is stored in bfloat16, so keeping the weights in bfloat16 is bit-identical to the published values. Measured against the float32 path: **0.9992 mask IoU, 46% less VRAM (1.9 GB vs 3.5 GB), ~7× faster model loading and ~5% faster per image.**
 - **Load weights straight into VRAM** — builds the model on the GPU and reads the safetensors file directly into VRAM, skipping the ~3.4 GB float32 copy in system RAM. Roughly **2.5× faster model loading**.
@@ -298,7 +300,7 @@ Everything on this tab applies to **every** other tab and is saved with your pre
 
 ### Runtime probe
 
-One click imports torch in a throw-away subprocess and reports what your machine can actually do: Python and platform, torch and CUDA versions, every GPU with its compute capability and VRAM, the status of Triton / FlashAttention / xformers / SageAttention / torchao, whether `torch.compile` is genuinely usable on this box (CUDA root, host compiler, ninja, cache path), and whether each model backend is ready. Then the subprocess exits and the memory is gone.
+One click imports torch — in a throw-away subprocess if *Run every task in a subprocess* is ticked, otherwise in this process — and reports what your machine can actually do: Python and platform, torch and CUDA versions, every GPU with its compute capability and VRAM, the status of Triton / FlashAttention / xformers / SageAttention / torchao, whether `torch.compile` is genuinely usable on this box (CUDA root, host compiler, ninja, cache path), and whether each model backend is ready. In subprocess mode the process then exits and the memory is gone.
 
 ![Runtime probe](https://cdn-uploads.huggingface.co/production/uploads/6345bd89fe134dfd7a0dba40/NMtateTl-nay5eO8nCWjv.jpeg)
 

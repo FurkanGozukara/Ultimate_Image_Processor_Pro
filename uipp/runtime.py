@@ -162,6 +162,93 @@ def empty_cuda_cache() -> None:
         pass
 
 
+def release_memory() -> None:
+    """Free a just-dropped model from RAM *and* VRAM.
+
+    Dropping the last reference to a torch module is not enough on its own:
+    ``nn.Module`` graphs are full of reference cycles (parent/child links, hooks,
+    the autograd metadata on every parameter), so the objects sit in the
+    collector's cycle queue until a collection runs.  While they sit there the
+    parameters are still alive, their CUDA blocks are still owned, and
+    ``empty_cache`` therefore returns nothing to the driver.  Collecting first
+    and emptying second is what actually gives the memory back.
+    """
+
+    import gc
+
+    gc.collect()
+    empty_cuda_cache()
+
+
+def clear_cublas_workspaces() -> None:
+    """Return the per-stream cuBLAS workspaces (~32 MB) to the allocator.
+
+    cuBLAS keeps a scratch buffer per stream from the first matmul until the
+    process exits, so it survives dropping every model.  Worth reclaiming when
+    the user explicitly asks for the memory back; not worth it between two
+    models, where the next matmul would simply allocate it again.
+    """
+
+    if not torch_is_loaded():
+        return
+    torch = get_torch()
+    try:
+        torch._C._cuda_clearCublasWorkspaces()
+    except Exception:
+        pass
+
+
+def reset_compiled_graphs() -> None:
+    """Forget every ``torch.compile`` graph built in this process.
+
+    Dynamo keeps compiled code (and the guards that reference the module it was
+    traced from) in a process-wide cache.  Those guards are a live reference to
+    the model, so a compiled model that is merely dereferenced stays in VRAM.
+    Only worth calling when a compiled model is actually being dropped: the new
+    model gets its own cache entries either way, and the on-disk Inductor cache
+    under ``.cache/uipp`` survives this, so a rebuild is still warm.
+    """
+
+    if not torch_is_loaded():
+        return
+    try:
+        import torch._dynamo as dynamo
+
+        dynamo.reset()
+    except Exception:
+        pass
+
+
+def allocated_vram_mb(device: str | int = 0) -> float:
+    """Bytes torch currently has live on ``device``, in MB (0.0 without CUDA)."""
+
+    if not torch_is_loaded():
+        return 0.0
+    torch = get_torch()
+    try:
+        if not torch.cuda.is_available():
+            return 0.0
+        idx = int(str(device).rsplit(":", 1)[-1]) if not isinstance(device, int) else device
+        return torch.cuda.memory_allocated(idx) / (1024**2)
+    except Exception:
+        return 0.0
+
+
+def reserved_vram_mb(device: str | int = 0) -> float:
+    """Bytes the caching allocator holds from the driver on ``device``, in MB."""
+
+    if not torch_is_loaded():
+        return 0.0
+    torch = get_torch()
+    try:
+        if not torch.cuda.is_available():
+            return 0.0
+        idx = int(str(device).rsplit(":", 1)[-1]) if not isinstance(device, int) else device
+        return torch.cuda.memory_reserved(idx) / (1024**2)
+    except Exception:
+        return 0.0
+
+
 def resolve_device(requested: str | int | None) -> str:
     """Normalise a UI GPU id into a torch device string, falling back to CPU."""
 

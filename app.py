@@ -1,9 +1,11 @@
 """Ultimate Image Processing Toolkit by SECourses - launcher.
 
-This process deliberately imports **no** machine-learning library: torch,
-ultralytics, SAM 3.1 and GroundingDINO are only imported inside a job, which by
-default runs in a throw-away subprocess.  The Gradio server therefore holds no
-CUDA context and no model weights, and VRAM returns to zero after every task.
+This process deliberately imports **no** machine-learning library on start-up:
+torch, ultralytics, SAM 3.1 and GroundingDINO are only imported once a job
+actually runs.  Jobs run in this process by default and keep their model loaded
+between runs; switching model unloads the previous one first, and ticking *Run
+every task in a subprocess* on the Performance tab moves each job into a
+throw-away process that returns its VRAM in full when it exits.
 
     python app.py                 # open the UI in your browser
     python app.py --share         # public Gradio link

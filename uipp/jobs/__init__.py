@@ -9,7 +9,19 @@ torch.
 from __future__ import annotations
 
 import importlib
+import threading
 from typing import Any, Callable, Optional
+
+# In-process jobs from different tabs can overlap: Gradio serialises each event
+# handler against itself, not against the others.  Model eviction has to know
+# about that, or a second job could unload the model the first one is still
+# running on.  See :func:`other_jobs_running`.
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_JOBS = 0
+# Set on the thread a job runs on, so "is anyone else busy?" can discount the
+# caller's own job.  A job asking is one of the count; the Performance tab's
+# unload button, which is not a job, is not.
+_IN_JOB = threading.local()
 
 JOBS: dict[str, str] = {
     "crop": "uipp.jobs.crop",
@@ -43,6 +55,20 @@ def load_job(name: str) -> Callable[..., dict]:
     return run
 
 
+def other_jobs_running() -> bool:
+    """True when a job other than the caller's own is running in this process.
+
+    Unloading a model is only safe while nobody else is mid-forward-pass on it,
+    so eviction is skipped while two jobs overlap.  The cost of skipping is the
+    old behaviour - both models stay resident until the next switch - which is
+    the right trade against tearing a running job's model out from under it.
+    """
+
+    mine = 1 if getattr(_IN_JOB, "active", False) else 0
+    with _ACTIVE_LOCK:
+        return (_ACTIVE_JOBS - mine) > 0
+
+
 def run_job_inprocess(
     name: str,
     payload: dict[str, Any],
@@ -52,10 +78,16 @@ def run_job_inprocess(
 ) -> dict[str, Any]:
     """Execute a job in the current interpreter (subprocess mode disabled)."""
 
+    global _ACTIVE_JOBS
+
     from ..subprocess_runner import JobCancelled
     from .context import make_inprocess_context
 
     ctx = make_inprocess_context(on_progress, cancel)
+    was_in_job = getattr(_IN_JOB, "active", False)
+    _IN_JOB.active = True
+    with _ACTIVE_LOCK:
+        _ACTIVE_JOBS += 1
     try:
         result = load_job(name)(payload, ctx)
     except JobCancelled as exc:
@@ -65,6 +97,10 @@ def run_job_inprocess(
 
         traceback.print_exc()
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_JOBS -= 1
+        _IN_JOB.active = was_in_job
     if not isinstance(result, dict):
         return {"ok": True, "result": result}
     result.setdefault("ok", True)

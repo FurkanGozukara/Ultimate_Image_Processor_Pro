@@ -554,13 +554,16 @@ class Sam3Predictor:
         return detections
 
     def unload(self) -> None:
-        """Release the GPU copy of the model."""
+        """Release the GPU copy of the model, in RAM and in VRAM."""
 
-        torch = get_torch()
+        from ..runtime import release_memory
+
+        _drop_from_cache(self)
+        # The processor holds its own reference to the model, so both have to go
+        # before the weights are unreachable.
         self._processor = None
         self.model = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_memory()
 
 
 def sdpa_ctx(options: Sam3Options, device: str):
@@ -618,17 +621,17 @@ def build_sam3_predictor(
         )
 
     key = base.cache_key()
-    if cache and key in _PREDICTOR_CACHE:
-        cached = _PREDICTOR_CACHE[key]
-        cached.options = base
-        cached._processor.need_masks = True
-        cached._processor.mask_chunk = max(1, int(base.mask_chunk))
-        cached._processor.chunked = bool(base.chunked_masks)
-        return cached
-
     with _BUILD_LOCK:
-        if cache and key in _PREDICTOR_CACHE:
-            return _PREDICTOR_CACHE[key]
+        # Any predictor built with different options is now dead weight: it is
+        # dropped *before* the new one is built so the two never share the card.
+        release_predictors(keep=key, log=log)
+        cached = _PREDICTOR_CACHE.get(key) if cache else None
+        if cached is not None:
+            cached.options = base
+            cached._processor.need_masks = True
+            cached._processor.mask_chunk = max(1, int(base.mask_chunk))
+            cached._processor.chunked = bool(base.chunked_masks)
+            return cached
         model = _build_model(base, log=log)
         predictor = Sam3Predictor(model, base)
         if cache:
@@ -636,15 +639,49 @@ def build_sam3_predictor(
         return predictor
 
 
-def clear_predictor_cache() -> None:
-    """Drop every cached predictor and free the GPU memory it holds."""
+def _drop_from_cache(predictor: "Sam3Predictor") -> None:
+    """Forget ``predictor`` so an unloaded object can never be handed out again."""
 
-    for predictor in list(_PREDICTOR_CACHE.values()):
+    for key, value in list(_PREDICTOR_CACHE.items()):
+        if value is predictor:
+            _PREDICTOR_CACHE.pop(key, None)
+
+
+def release_predictors(keep: tuple | None = None, *, log=None) -> list[str]:
+    """Unload every cached predictor except ``keep``.  Returns what was released.
+
+    Entries are detached from the cache first and unloaded afterwards, so a
+    failure part-way through can never leave a half-unloaded predictor reachable.
+    """
+
+    from . import eviction_allowed
+
+    doomed = [(key, value) for key, value in _PREDICTOR_CACHE.items() if key != keep]
+    if not doomed or not eviction_allowed():
+        return []
+    for key, _predictor in doomed:
+        _PREDICTOR_CACHE.pop(key, None)
+    released: list[str] = []
+    for key, predictor in doomed:
         try:
             predictor.unload()
         except Exception:
             pass
-    _PREDICTOR_CACHE.clear()
-    from ..runtime import empty_cuda_cache
+        if key[6]:  # compile_backbone
+            from ..runtime import reset_compiled_graphs
 
-    empty_cuda_cache()
+            reset_compiled_graphs()
+        released.append(f"{SAM3_DISPLAY_NAME} [{key[1]} @ {key[0]}, res {key[3]}]")
+    if log:
+        for name in released:
+            log(f"[models] released {name}")
+    return released
+
+
+def clear_predictor_cache() -> None:
+    """Drop every cached predictor and free the GPU memory it holds."""
+
+    release_predictors()
+    from ..runtime import release_memory
+
+    release_memory()

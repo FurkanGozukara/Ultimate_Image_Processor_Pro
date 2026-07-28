@@ -109,15 +109,15 @@ def build_execution_controls(shared: SharedUI) -> None:
     shared.track(
         "use_subprocess",
         gr.Checkbox(
-            label="Run every task in a subprocess (recommended)",
-            value=True,
+            label="Run every task in a subprocess",
+            value=False,
             info=(
-                "Each run starts a fresh Python process, does the work, then exits. "
-                "That returns 100% of the VRAM and RAM it used - models, CUDA context "
-                "and all - the moment the task finishes, so long sessions never creep "
-                "upwards. Untick only when you are debugging and want a stack trace in "
-                "this process; models then stay resident between runs (faster repeated "
-                "runs, permanently held VRAM)."
+                "Off by default: tasks run inside this process, so models stay resident "
+                "between runs (faster repeated runs, and stack traces land right here) "
+                "at the cost of VRAM and RAM held until you free it. Tick it and each "
+                "run starts a fresh Python process, does the work, then exits - that "
+                "returns 100% of the VRAM and RAM it used, models, CUDA context and all, "
+                "the moment the task finishes, so long sessions never creep upwards."
             ),
         ),
     )

@@ -181,11 +181,14 @@ class YoloDetector:
         return annotate_detections(image_rgb, detections)
 
     def unload(self) -> None:
-        self.model = None
-        self.refiner = None
-        from ..runtime import empty_cuda_cache
+        from ..runtime import release_memory
 
-        empty_cuda_cache()
+        _drop_from_cache(self)
+        self.model = None
+        # The refiner is owned by the SAM 2.1 module's own cache; dropping this
+        # reference is enough here, and that cache decides when to unload it.
+        self.refiner = None
+        release_memory()
 
 
 def _filter_classes(
@@ -267,14 +270,14 @@ def build_yolo(
         base = replace(base, device="cpu", half=False)
 
     key = base.cache_key()
-    if cache and key in _CACHE:
-        cached = _CACHE[key]
-        cached.options = base
-        return cached
-
     with _BUILD_LOCK:
-        if cache and key in _CACHE:
-            return _CACHE[key]
+        # Switching class selection swaps the weights file (COCO <-> face), so
+        # the previous model is dropped before the new one is read from disk.
+        release_detectors(keep=key, log=log)
+        cached = _CACHE.get(key) if cache else None
+        if cached is not None:
+            cached.options = base
+            return cached
         import os
 
         if not os.path.exists(base.weights):
@@ -294,10 +297,41 @@ def build_yolo(
         return detector
 
 
-def clear_cache() -> None:
-    for detector in list(_CACHE.values()):
+def _drop_from_cache(detector: "YoloDetector") -> None:
+    """Forget ``detector`` so an unloaded object can never be handed out again."""
+
+    for key, value in list(_CACHE.items()):
+        if value is detector:
+            _CACHE.pop(key, None)
+
+
+def release_detectors(keep: tuple | None = None, *, log=None) -> list[str]:
+    """Unload every cached YOLO model except ``keep``.  Returns what was released."""
+
+    import os
+
+    from . import eviction_allowed
+
+    doomed = [(key, value) for key, value in _CACHE.items() if key != keep]
+    if not doomed or not eviction_allowed():
+        return []
+    for key, _detector in doomed:
+        _CACHE.pop(key, None)
+    released: list[str] = []
+    for key, detector in doomed:
         try:
             detector.unload()
         except Exception:
             pass
-    _CACHE.clear()
+        released.append(f"YOLO [{os.path.basename(key[1])} @ {key[0]}]")
+    if log:
+        for name in released:
+            log(f"[models] released {name}")
+    return released
+
+
+def clear_cache() -> None:
+    release_detectors()
+    from ..runtime import release_memory
+
+    release_memory()

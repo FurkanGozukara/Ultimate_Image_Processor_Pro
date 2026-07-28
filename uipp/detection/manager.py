@@ -150,6 +150,50 @@ class DetectorBundle:
             pass
 
 
+def _effective_method(method: str) -> str:
+    """The backend :func:`load_detector` will actually build for ``method``.
+
+    Anything that is not one of the two SAM backends falls through to YOLO, so
+    the eviction below has to resolve the same way the dispatch does.
+    """
+
+    return method if method in (BACKEND_SAM3, BACKEND_SAM2) else DETECTION_YOLO
+
+
+def release_unused_backends(config: DetectorConfig, *, log=None) -> list[str]:
+    """Unload every backend ``config`` does not need.  Returns what was released.
+
+    Called before the requested backend is built, not after, so a switch never
+    holds the outgoing and the incoming model on the card at the same time.
+    """
+
+    from ..jobs import other_jobs_running
+    from . import sam2_gdino, sam3, yolo
+
+    if other_jobs_running():
+        # Another job in this process is using a model right now.  Both stay
+        # loaded until the next switch happens on a quiet process.
+        if log:
+            log("[models] another job is running; keeping its model loaded")
+        return []
+
+    method = _effective_method(config.method)
+    # YOLO is the only backend that keeps a second model around: SAM 2.1 alone,
+    # used to turn its boxes into masks when the user asked for that mask source.
+    need_refiner = method == DETECTION_YOLO and str(config.yolo_mask_mode) == YOLO_MASK_SAM
+
+    released: list[str] = []
+    if method != BACKEND_SAM3:
+        released += sam3.release_predictors(log=log)
+    if method != BACKEND_SAM2:
+        released += sam2_gdino.release_detectors(log=log)
+    if method != DETECTION_YOLO:
+        released += yolo.release_detectors(log=log)
+    if not need_refiner:
+        released += sam2_gdino.release_refiners(log=log)
+    return released
+
+
 def load_detector(config: DetectorConfig, *, log=None) -> DetectorBundle:
     """Load whichever backend ``config`` asks for, applying perf switches first."""
 
@@ -157,6 +201,7 @@ def load_detector(config: DetectorConfig, *, log=None) -> DetectorBundle:
     config.device = device
     set_current_device(device)
     apply_perf_settings(config.perf, device)
+    release_unused_backends(config, log=log)
 
     if config.method == BACKEND_SAM3:
         from .sam3 import Sam3Options, build_sam3_predictor
@@ -236,16 +281,26 @@ def _yolo_refiner(config: DetectorConfig, device: str, *, log=None):
         return None
 
 
-def unload_all() -> None:
-    """Drop every cached backend and free VRAM."""
+def unload_all(*, log=None) -> list[str]:
+    """Drop every cached backend and free the RAM and VRAM it held."""
 
     from . import sam2_gdino, sam3, yolo
 
-    for module in (sam3, sam2_gdino, yolo):
+    released: list[str] = []
+    for release in (
+        sam3.release_predictors,
+        sam2_gdino.release_detectors,
+        sam2_gdino.release_refiners,
+        yolo.release_detectors,
+    ):
         try:
-            module.clear_cache() if hasattr(module, "clear_cache") else module.clear_predictor_cache()
+            released += release(log=log)
         except Exception:
             pass
-    from ..runtime import empty_cuda_cache
+    from ..runtime import clear_cublas_workspaces, release_memory
 
-    empty_cuda_cache()
+    # This is the explicit "give me the memory back" path, so it also drops the
+    # scratch buffers a model switch would sensibly leave in place.
+    clear_cublas_workspaces()
+    release_memory()
+    return released
