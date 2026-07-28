@@ -2,7 +2,7 @@ outputs
 old_codes
 generated_masks
 generated_negative_masks
-models
+/models/
 venv
 clip_seg
 sha256_cache.json
