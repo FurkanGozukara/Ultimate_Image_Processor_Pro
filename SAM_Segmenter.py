@@ -4,6 +4,7 @@ import torch
 import cv2
 from PIL import Image
 import os
+import sys
 from dataclasses import dataclass
 from typing import List, Dict, Any, Optional
 from tqdm import tqdm
@@ -13,30 +14,60 @@ import multiprocessing
 from multiprocessing import Process, Queue, Value, Lock, Manager
 import queue
 from multiprocessing import Value
-# Assuming these are available in your environment
-from sam2.build_sam import build_sam2
-from sam2.sam2_image_predictor import SAM2ImagePredictor
-from GroundingDINO.groundingdino.util.inference import load_model, load_image, predict
 from torchvision.ops import box_convert
 import tempfile
 import argparse
 import threading
-import queue
-import gradio as gr
-from multiprocessing import Queue
-import os
-import threading
+
+# --- Vendored SAM 3.1 (no clone, no pip install: code lives in ./sam3) ---
+import sam3_backend
+from sam3_backend import (
+    SAM3_CHECKPOINT,
+    SAM3_MODEL_DIR,
+    Sam3Detection,
+    build_sam3_predictor,
+    split_prompt,
+)
+
+# --- Legacy SAM 2.1 + GroundingDINO stack (kept alongside SAM 3.1) ---
+try:
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+
+    SAM2_IMPORT_ERROR = None
+except ImportError as _exc:  # pragma: no cover - depends on the install
+    build_sam2 = None
+    SAM2ImagePredictor = None
+    SAM2_IMPORT_ERROR = str(_exc)
+
+try:
+    from GroundingDINO.groundingdino.util.inference import (
+        load_model,
+        load_image,
+        predict,
+    )
+
+    GROUNDING_DINO_IMPORT_ERROR = None
+except ImportError as _exc:  # pragma: no cover - optional legacy dependency
+    load_model = load_image = predict = None
+    GROUNDING_DINO_IMPORT_ERROR = str(_exc)
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description='SAM Segmenter with Gradio Interface')
-    parser.add_argument('--share', action='store_true', 
-                       help='Enable Gradio live sharing (default: False)')
+    parser.add_argument('--share', action='store_true',
+                        help='Enable Gradio live sharing (default: False)')
+    parser.add_argument('--server-port', type=int, default=None,
+                        help='Port to serve the Gradio app on (default: auto)')
+    parser.add_argument('--server-name', type=str, default=None,
+                        help='Host to bind the Gradio app to (default: 127.0.0.1)')
+    parser.add_argument('--no-browser', action='store_true',
+                        help='Do not open a browser window on launch')
     return parser.parse_args()
 
 # --- Configuration (Adjust paths as needed) ---
-import os
 
-BASE_MODEL_DIR = os.path.join(os.path.dirname(__file__), 'models')
+BASE_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models')
 
 # Create paths that work on all platforms
 SAM2_CHECKPOINT = os.path.join(BASE_MODEL_DIR, "sam2.1_hiera_large.pt")
@@ -52,12 +83,74 @@ MASKS_DIR = "generated_masks"
 # Add new constant for negative masks directory
 NEGATIVE_MASKS_DIR = "generated_negative_masks"
 
+# --- Segmentation backends -------------------------------------------------
+BACKEND_SAM3 = "SAM 3.1 (concept prompts)"
+BACKEND_SAM2 = "SAM 2.1 + GroundingDINO"
+
+SAM3_DEFAULT_CONFIDENCE = 0.5
+
+
+def sam3_status() -> Optional[str]:
+    """Reason SAM 3.1 is unusable, or None when it is ready."""
+    return sam3_backend.availability_error()
+
+
+def sam2_status() -> Optional[str]:
+    """Reason the legacy SAM 2.1 + GroundingDINO stack is unusable."""
+    problems = []
+    if SAM2_IMPORT_ERROR:
+        problems.append(f"sam2 package not importable ({SAM2_IMPORT_ERROR})")
+    if GROUNDING_DINO_IMPORT_ERROR:
+        problems.append(
+            f"GroundingDINO package not importable ({GROUNDING_DINO_IMPORT_ERROR})"
+        )
+    for label, path in (
+        ("SAM 2.1 checkpoint", SAM2_CHECKPOINT),
+        ("SAM 2.1 config", SAM2_MODEL_CONFIG),
+        ("GroundingDINO config", GROUNDING_DINO_CONFIG),
+        ("GroundingDINO checkpoint", GROUNDING_DINO_CHECKPOINT),
+    ):
+        if not os.path.exists(path):
+            problems.append(f"{label} missing at {path}")
+    return "; ".join(problems) if problems else None
+
+
+def available_backends() -> List[str]:
+    """Backends that can actually run right now, best one first."""
+    backends = []
+    if sam3_status() is None:
+        backends.append(BACKEND_SAM3)
+    if sam2_status() is None:
+        backends.append(BACKEND_SAM2)
+    return backends or [BACKEND_SAM3]
+
+
+def default_backend() -> str:
+    return available_backends()[0]
+
+
+def backend_status_html() -> str:
+    """Small status banner listing which backends are loadable."""
+    rows = []
+    for name, problem in ((BACKEND_SAM3, sam3_status()), (BACKEND_SAM2, sam2_status())):
+        if problem is None:
+            rows.append(f"<li><b>{name}</b>: <span style='color:#16a34a'>ready</span></li>")
+        else:
+            rows.append(
+                f"<li><b>{name}</b>: <span style='color:#dc2626'>unavailable</span> "
+                f"<small>({problem})</small></li>"
+            )
+    return "<div><b>Segmentation backends</b><ul>" + "".join(rows) + "</ul></div>"
+
 # --- Make input_folder truly global ---
 input_folder = ""  # Initialize globally
 
 # --- Synchronization ---
 debug = True
 stop_processing = Value('b', False)  # Initialize as a multiprocessing Value
+# Set only by the Stop button. `stop_processing` is also raised during normal
+# teardown, so it cannot be used to tell a cancelled run from a finished one.
+user_stop_requested = threading.Event()
 worker_timings = {}
 
 def scan_existing_masks(input_folder: str, output_masks_folder: str) -> tuple[list, list]:
@@ -106,20 +199,22 @@ def open_folder_negative_mask():
     elif platform.system() == "Linux":
         os.system(f'xdg-open "{open_folder_path}"')
 
-# --- Model Loading (For Single Image Processing) ---
-# Check if files exist
-if not os.path.exists(SAM2_CHECKPOINT):
-    print(f"Error: SAM2 checkpoint file not found at {SAM2_CHECKPOINT}")
-    exit()
-if not os.path.exists(SAM2_MODEL_CONFIG):
-    print(f"Error: SAM2 model config file not found at {SAM2_MODEL_CONFIG}")
-    exit()
-if not os.path.exists(GROUNDING_DINO_CONFIG):
-    print(f"Error: Grounding DINO config file not found at {GROUNDING_DINO_CONFIG}")
-    exit()
-if not os.path.exists(GROUNDING_DINO_CHECKPOINT):
-    print(f"Error: Grounding DINO checkpoint file not found at {GROUNDING_DINO_CHECKPOINT}")
-    exit()
+# --- Model availability report (never fatal: one backend is enough) ---
+_sam3_problem = sam3_status()
+_sam2_problem = sam2_status()
+if _sam3_problem is None:
+    print(f"[SAM Segmenter] SAM 3.1 ready: {SAM3_MODEL_DIR}")
+else:
+    print(f"[SAM Segmenter] SAM 3.1 unavailable -> {_sam3_problem}")
+if _sam2_problem is None:
+    print(f"[SAM Segmenter] SAM 2.1 + GroundingDINO ready: {SAM2_CHECKPOINT}")
+else:
+    print(f"[SAM Segmenter] SAM 2.1 + GroundingDINO unavailable -> {_sam2_problem}")
+if _sam3_problem is not None and _sam2_problem is not None:
+    print(
+        "[SAM Segmenter] WARNING: no segmentation backend is loadable. "
+        "Run HF_model_downloader_img_process.py to fetch the model weights."
+    )
 
 
 if os.name != 'nt':  # 'nt' is the os.name value for Windows
@@ -260,9 +355,93 @@ def segment(
     # Assign masks to detection results
     for detection_result, mask in zip(detection_results, masks):
         detection_result.mask = mask > 0  # Convert to boolean mask
-        
+
     return detection_results
-    
+
+
+def detect_and_segment_sam3(
+    image,
+    prompt: str,
+    sam3_predictor,
+    confidence_threshold: float = SAM3_DEFAULT_CONFIDENCE,
+) -> List[DetectionResult]:
+    """SAM 3.1 path: one model does detection *and* segmentation from text.
+
+    Multi-concept prompts ("eye. lips. ear.") are split and queried one concept
+    at a time, so the familiar GroundingDINO prompt syntax keeps working.
+    """
+    if sam3_predictor is None:
+        raise RuntimeError("SAM 3.1 predictor was not initialised")
+
+    detections = sam3_predictor.predict(
+        image, prompt, confidence_threshold=confidence_threshold
+    )
+    results: List[DetectionResult] = []
+    for det in detections:
+        x1, y1, x2, y2 = det.box
+        results.append(
+            DetectionResult(
+                score=det.score,
+                label=det.label,
+                box=BoundingBox(xmin=int(x1), ymin=int(y1), xmax=int(x2), ymax=int(y2)),
+                mask=det.mask,
+            )
+        )
+    return results
+
+
+def run_backend(
+    backend: str,
+    image_array,
+    temp_image_path: Optional[str],
+    prompt: str,
+    box_threshold: float,
+    text_threshold: float,
+    sam3_confidence: float,
+    local_sam2_predictor=None,
+    local_grounding_model=None,
+    sam3_predictor=None,
+) -> List[DetectionResult]:
+    """Detect + segment with whichever backend the user picked."""
+    if not prompt or not str(prompt).strip():
+        return []
+
+    if backend == BACKEND_SAM3:
+        return detect_and_segment_sam3(
+            image_array, prompt, sam3_predictor, sam3_confidence
+        )
+
+    labels = [prompt]
+    detections = detect(
+        temp_image_path,
+        labels,
+        box_threshold,
+        text_threshold,
+        local_grounding_model=local_grounding_model,
+    )
+    if not detections:
+        return []
+    return segment(temp_image_path, detections, local_sam2_predictor=local_sam2_predictor)
+
+
+def load_backend_models(backend: str, device: str):
+    """Load the models a backend needs. Returns (sam2_predictor, gdino, sam3)."""
+    if backend == BACKEND_SAM3:
+        return None, None, build_sam3_predictor(device=device)
+
+    problem = sam2_status()
+    if problem:
+        raise RuntimeError(f"{BACKEND_SAM2} is unavailable: {problem}")
+    sam2_model = build_sam2(SAM2_MODEL_CONFIG, SAM2_CHECKPOINT, device=device)
+    sam2_predictor = SAM2ImagePredictor(sam2_model)
+    grounding_model = load_model(
+        model_config_path=GROUNDING_DINO_CONFIG,
+        model_checkpoint_path=GROUNDING_DINO_CHECKPOINT,
+        device=device,
+    )
+    return sam2_predictor, grounding_model, None
+
+
 def check_exif_orientation(image):
     """Check if image has EXIF orientation that needs correction."""
     try:
@@ -326,9 +505,11 @@ def save_image_without_exif(img, save_path):
     # Save without EXIF data
     img.convert("RGB").save(save_path, format='PNG')
 
-def process_image(input_image, text_prompt, box_threshold, text_threshold, save_mask, local_sam2_predictor, local_grounding_model, output_dir, masks_dir, processed_files_queue, processed_count, lock, image_path=None, negative_prompt=None, negative_masks_dir=None):
+def process_image(input_image, text_prompt, box_threshold, text_threshold, save_mask, local_sam2_predictor, local_grounding_model, output_dir, masks_dir, processed_files_queue, processed_count, lock, image_path=None, negative_prompt=None, negative_masks_dir=None, backend=None, sam3_predictor=None, sam3_confidence=SAM3_DEFAULT_CONFIDENCE, detections_out=None):
     global input_folder
     temp_image_path = None
+    if backend is None:
+        backend = BACKEND_SAM3 if sam3_predictor is not None else BACKEND_SAM2
 
     try:
         timestamp = int(time.time() * 1000000)
@@ -370,17 +551,28 @@ def process_image(input_image, text_prompt, box_threshold, text_threshold, save_
                 temp_image_path = os.path.join(temp_fix_dir, temp_filename)
             save_image_without_exif(input_image, temp_image_path)
 
-        # Detect and segment using temp_image_path
-        labels = [text_prompt]
-        detections = detect(temp_image_path, labels, box_threshold, text_threshold, local_grounding_model=local_grounding_model)
+        # Detect and segment with the selected backend
+        detections = run_backend(
+            backend,
+            np.array(input_image),
+            temp_image_path,
+            text_prompt,
+            box_threshold,
+            text_threshold,
+            sam3_confidence,
+            local_sam2_predictor=local_sam2_predictor,
+            local_grounding_model=local_grounding_model,
+            sam3_predictor=sam3_predictor,
+        )
+
+        if detections_out is not None:
+            detections_out.extend(detections)
 
         if not detections:
             print(f"No detections found for image with prompt '{text_prompt}'")
             if temp_image_path != image_path and temp_image_path and os.path.exists(temp_image_path):
                 os.remove(temp_image_path)
             return np.array(input_image), None, [], temp_image_path, None
-
-        detections = segment(temp_image_path, detections, local_sam2_predictor=local_sam2_predictor)
 
         # Create visualization
         segmented_image = annotate(input_image, detections)
@@ -404,12 +596,20 @@ def process_image(input_image, text_prompt, box_threshold, text_threshold, save_
             
             # Process negative prompt if provided
             if negative_prompt and negative_prompt.strip():
-                negative_labels = [negative_prompt]
-                negative_detections = detect(temp_image_path, negative_labels, box_threshold, text_threshold, local_grounding_model=local_grounding_model)
-                
+                negative_detections = run_backend(
+                    backend,
+                    np.array(input_image),
+                    temp_image_path,
+                    negative_prompt,
+                    box_threshold,
+                    text_threshold,
+                    sam3_confidence,
+                    local_sam2_predictor=local_sam2_predictor,
+                    local_grounding_model=local_grounding_model,
+                    sam3_predictor=sam3_predictor,
+                )
+
                 if negative_detections:
-                    negative_detections = segment(temp_image_path, negative_detections, local_sam2_predictor=local_sam2_predictor)
-                    
                     # Create negative mask
                     negative_mask = np.zeros(np.array(input_image).shape[:2], dtype=np.uint8)
                     for detection in negative_detections:
@@ -529,25 +729,26 @@ def worker_process(
     status_queue: Queue,
     big_lock: Lock,
     negative_prompt: str = None,
-    negative_masks_folder: str = None
+    negative_masks_folder: str = None,
+    backend: str = BACKEND_SAM3,
+    sam3_confidence: float = SAM3_DEFAULT_CONFIDENCE
 ):
+    local_sam2_predictor = None
+    local_grounding_model = None
+    local_sam3_predictor = None
     try:
         device = f"cuda:{gpu_id}"
-        status_queue.put(f"INFO:Worker {worker_id} starting on GPU {gpu_id}")
-        print(f"Worker {worker_id} on GPU {gpu_id} starting on device {device}")
+        status_queue.put(f"INFO:Worker {worker_id} starting on GPU {gpu_id} with {backend}")
+        print(f"Worker {worker_id} on GPU {gpu_id} starting on device {device} with {backend}")
 
         # Load models
         try:
-            local_sam2_model = build_sam2(SAM2_MODEL_CONFIG, SAM2_CHECKPOINT, device=device)
-            local_sam2_predictor = SAM2ImagePredictor(local_sam2_model)
-            local_grounding_model = load_model(
-                model_config_path=GROUNDING_DINO_CONFIG,
-                model_checkpoint_path=GROUNDING_DINO_CHECKPOINT,
-                device=device
+            local_sam2_predictor, local_grounding_model, local_sam3_predictor = (
+                load_backend_models(backend, device)
             )
-            status_queue.put(f"INFO:Models loaded successfully on GPU {gpu_id}")
+            status_queue.put(f"INFO:{backend} loaded successfully on GPU {gpu_id}")
         except Exception as e:
-            error_msg = f"Failed to load models on GPU {gpu_id}: {str(e)}"
+            error_msg = f"Failed to load {backend} on GPU {gpu_id}: {str(e)}"
             status_queue.put(f"ERROR:{error_msg}")
             results_queue.put(error_msg)
             return
@@ -599,7 +800,10 @@ def worker_process(
                         lock=big_lock,
                         image_path=image_path,
                         negative_prompt=negative_prompt,
-                        negative_masks_dir=negative_masks_folder
+                        negative_masks_dir=negative_masks_folder,
+                        backend=backend,
+                        sam3_predictor=local_sam3_predictor,
+                        sam3_confidence=sam3_confidence
                     )
 
                     # Save outputs
@@ -657,9 +861,11 @@ def worker_process(
     finally:
         # Cleanup
         try:
-            del local_sam2_model
+            if local_sam3_predictor is not None:
+                sam3_backend.clear_predictor_cache()
             del local_sam2_predictor
             del local_grounding_model
+            del local_sam3_predictor
             torch.cuda.empty_cache()
             status_queue.put(f"INFO:Worker {worker_id} cleaned up successfully")
         except Exception as e:
@@ -676,7 +882,9 @@ def batch_process_images(
     gpu_ids,
     status_queue,
     skip_existing=False,
-    negative_prompt=None
+    negative_prompt=None,
+    backend=BACKEND_SAM3,
+    sam3_confidence=SAM3_DEFAULT_CONFIDENCE
 ):
     global input_folder, stop_processing
     input_folder = input_folder_local
@@ -760,7 +968,9 @@ def batch_process_images(
                             status_queue,
                             big_lock,
                             negative_prompt,
-                            negative_masks_folder
+                            negative_masks_folder,
+                            backend,
+                            sam3_confidence
                         )
                     )
                     p.start()
@@ -815,145 +1025,290 @@ def batch_process_images(
         status_queue.put(f"ERROR:{error_message}")
         return error_message
 
+
+SAM2_SINGLE_CACHE = {}
+
+
+def get_single_image_models(backend: str, device: str = None):
+    """Load (and cache) the models the single-image tab needs."""
+    device = device or DEVICE
+    if backend == BACKEND_SAM3:
+        return None, None, build_sam3_predictor(device=device)
+
+    key = (backend, device)
+    if key not in SAM2_SINGLE_CACHE:
+        SAM2_SINGLE_CACHE[key] = load_backend_models(backend, device)[:2]
+    sam2_predictor, grounding_model = SAM2_SINGLE_CACHE[key]
+    return sam2_predictor, grounding_model, None
+
+
+def detections_to_rows(detections: List[DetectionResult]) -> List[List]:
+    """Flatten detections into rows for the results table."""
+    rows = []
+    for det in detections:
+        rows.append(
+            [
+                det.label,
+                round(float(det.score), 4),
+                det.box.xmin,
+                det.box.ymin,
+                det.box.xmax,
+                det.box.ymax,
+                int(det.mask.sum()) if det.mask is not None else 0,
+            ]
+        )
+    return rows
+
+
 # Update the Gradio interface to handle the new return value
 def create_gradio_interface():
-    with gr.Blocks(title="SAM 2 Batch Segmentation APP by SECourses") as interface:
-        gr.Markdown("# SAM 2 Batch Segmentation APP by SECourses V28 > https://www.patreon.com/posts/120352012")
-        with gr.Tab("Single Image Processing"):
-            with gr.Row():
-                with gr.Column():
-                    input_image = gr.Image(type="numpy", label="Input Image", height=500)
-                    text_prompt = gr.Textbox(
-                        label="Enter object to segment. Make sure it is lowercase and each word ends with . Also plural or singular makes difference",
-                        value="eye. lips. ear.",
-                        placeholder="Enter object to segment. Make sure it is lowercase and each word ends with . ",
-                    )
-                    negative_prompt = gr.Textbox(
-                        label="Enter objects to exclude from mask (negative prompt). Same format as positive prompt.",
-                        value="",
-                        placeholder="e.g., nose. hair.",
-                    )
-                    box_threshold = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        step=0.05,
-                        value=0.35,
-                        label="Box Threshold",
-                    )
-                    text_threshold = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        step=0.05,
-                        value=0.25,
-                        label="Text Threshold",
-                    )
-                    run_button = gr.Button("Process Image")
-                with gr.Column():
-                    output_image = gr.Image(type="numpy", label="Output Image", height=500)
-                    btn_open_outputs = gr.Button("Open Outputs Folder")
-                    btn_open_outputs.click(fn=open_folder)
-                    output_mask = gr.Image(type="numpy", label="Output Mask", height=500)
-                    btn_open_outputs_mask = gr.Button("Open Generated Masks Folder")
-                    btn_open_outputs_mask.click(fn=open_folder_mask)
-                    output_negative_mask = gr.Image(type="numpy", label="Negative Mask", height=500, visible=False)
-                    btn_open_neg_masks = gr.Button("Open Negative Masks Folder", visible=False)
-                    btn_open_neg_masks.click(fn=open_folder_negative_mask)
-                    mask_coordinates_output = gr.Textbox(label="Mask Coordinates", visible=False)
+    backends = available_backends()
+    initial_backend = default_backend()
 
-        with gr.Tab("Batch Processing"):
-            with gr.Row():
-                with gr.Column(scale=1):
-                    input_folder_textbox = gr.Textbox(
-                        label="Input Folder",
-                        placeholder="Enter path to input folder",
-                        interactive=True
-                    )
-                    output_segmented_folder = gr.Textbox(
-                        label="Output Segmented Images Folder",
-                        placeholder="Enter path to output segmented images folder",
-                        value="",
-                        interactive=True
-                    )
-                    output_masks_folder = gr.Textbox(
-                        label="Output Masks Folder",
-                        placeholder="Enter path to output masks folder",
-                        value="",
-                        interactive=True
-                    )
-                    # Add this in the first Column of Batch Processing tab
-                    skip_existing = gr.Checkbox(
-                        label="Skip Processing if Mask Exists",
-                        value=False,
-                        interactive=True
-                    )
-                    batch_text_prompt = gr.Textbox(
-                        label="Enter object to segment",
-                        value="eye. lips. ear.",
-                        placeholder="Enter object to segment (lowercase, end with periods)",
-                        interactive=True
-                    )
-                    batch_negative_prompt = gr.Textbox(
-                        label="Enter objects to exclude from mask (negative prompt)",
-                        value="",
-                        placeholder="e.g., nose. hair.",
-                        interactive=True
-                    )
-                    batch_box_threshold = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        step=0.05,
-                        value=0.35,
-                        label="Box Threshold",
-                        interactive=True
-                    )
-                    batch_text_threshold = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        step=0.05,
-                        value=0.25,
-                        label="Text Threshold",
-                        interactive=True
-                    )
-                    batch_size_input = gr.Number(
-                        label="Batch Size",
-                        value=2,
-                        precision=0,
-                        interactive=True
-                    )
-                    gpu_ids_input = gr.Textbox(
-                        label="GPU IDs (comma-separated)",
-                        placeholder="e.g., 0,1",
-                        value="0",
-                        interactive=True
-                    )
-                with gr.Column(scale=1):
-                    status_display = gr.HTML(
-                        label="Status Display",
-                        value="<div>Ready to start processing...</div>"
-                    )
-                    gr.HTML("<div>Progress:</div>")  # Add label as separate component
-                    progress_bar = gr.Progress()
-                    batch_status = gr.Textbox(
-                        label="Processing Status",
-                        interactive=False,
-                        max_lines=10
-                    )
-                    error_display = gr.Textbox(
-                        label="Errors",
-                        interactive=False,
-                        visible=False
-                    )
-                    with gr.Row():
-                        batch_run_button = gr.Button(
-                            "Start Batch Processing",
-                            variant="primary"
+    with gr.Blocks(title="SAM 3.1 + SAM 2.1 Batch Segmentation APP by SECourses") as interface:
+        gr.Markdown(
+            "# SAM 3.1 + SAM 2.1 Batch Segmentation APP by SECourses V29 "
+            "> https://www.patreon.com/posts/120352012"
+        )
+
+        # --- Gradio 6 sidebar: backend choice + model status, shared by both tabs ---
+        with gr.Sidebar(label="Models & Folders", open=True):
+            gr.Markdown("### Segmentation backend")
+            backend_selector = gr.Radio(
+                choices=backends,
+                value=initial_backend,
+                label="Backend",
+                info=(
+                    "SAM 3.1 segments open-vocabulary concepts from text alone. "
+                    "SAM 2.1 + GroundingDINO is the previous two-stage pipeline."
+                ),
+            )
+            backend_status = gr.HTML(value=backend_status_html(), padding=True)
+            gr.Markdown("### Output folders")
+            btn_open_outputs = gr.Button("Open Outputs Folder", size="sm")
+            btn_open_outputs_mask = gr.Button("Open Generated Masks Folder", size="sm")
+            btn_open_neg_masks = gr.Button("Open Negative Masks Folder", size="sm")
+            btn_open_outputs.click(fn=open_folder, api_visibility="private")
+            btn_open_outputs_mask.click(fn=open_folder_mask, api_visibility="private")
+            btn_open_neg_masks.click(fn=open_folder_negative_mask, api_visibility="private")
+
+        with gr.Tabs():
+            with gr.Tab("Single Image Processing"):
+                with gr.Row():
+                    with gr.Column():
+                        input_image = gr.Image(
+                            type="numpy",
+                            label="Input Image",
+                            height=460,
+                            buttons=["fullscreen"],
                         )
-                        stop_batch_button = gr.Button(
-                            "Stop Processing",
-                            variant="stop",
-                            interactive=False
+                        text_prompt = gr.Textbox(
+                            label="Objects to segment",
+                            info=(
+                                "Separate concepts with periods, e.g. 'eye. lips. ear.'. "
+                                "SAM 3.1 runs one query per concept; lowercase short "
+                                "noun phrases work best."
+                            ),
+                            value="eye. lips. ear.",
+                            placeholder="eye. lips. ear.",
                         )
-                    clear_button = gr.Button("Clear Status")
+                        negative_prompt = gr.Textbox(
+                            label="Objects to exclude (negative prompt)",
+                            info="Same syntax. These regions are subtracted from the mask.",
+                            value="",
+                            placeholder="e.g., nose. hair.",
+                        )
+                        sam3_confidence = gr.Slider(
+                            minimum=0.05,
+                            maximum=0.95,
+                            step=0.05,
+                            value=SAM3_DEFAULT_CONFIDENCE,
+                            label="SAM 3.1 Confidence Threshold",
+                            info="Higher keeps only the most certain instances.",
+                            visible=initial_backend == BACKEND_SAM3,
+                        )
+                        with gr.Group(visible=initial_backend == BACKEND_SAM2) as sam2_threshold_group:
+                            box_threshold = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                step=0.05,
+                                value=0.35,
+                                label="Box Threshold (GroundingDINO)",
+                            )
+                            text_threshold = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                step=0.05,
+                                value=0.25,
+                                label="Text Threshold (GroundingDINO)",
+                            )
+                        save_mask_checkbox = gr.Checkbox(
+                            value=True, label="Save Mask to generated_masks/"
+                        )
+                        run_button = gr.Button("Process Image", variant="primary")
+                    with gr.Column():
+                        output_image = gr.Image(
+                            type="numpy",
+                            label="Segmented Image",
+                            height=460,
+                            buttons=["download", "fullscreen"],
+                        )
+                        output_mask = gr.Image(
+                            type="numpy",
+                            label="Output Mask",
+                            height=380,
+                            buttons=["download", "fullscreen"],
+                        )
+                        output_negative_mask = gr.Image(
+                            type="numpy",
+                            label="Negative Mask",
+                            height=380,
+                            buttons=["download", "fullscreen"],
+                            visible=False,
+                        )
+                        detections_table = gr.Dataframe(
+                            headers=["label", "score", "x1", "y1", "x2", "y2", "mask px"],
+                            label="Detections",
+                            # row_count is left unset so the table sizes itself to
+                            # however many instances the backend returned.
+                            column_count=7,
+                            max_height=320,
+                            interactive=False,
+                            buttons=["copy"],
+                        )
+                        single_status = gr.Markdown("")
+                        mask_coordinates_output = gr.Textbox(
+                            label="Mask Coordinates", visible=False
+                        )
+
+            with gr.Tab("Batch Processing"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        input_folder_textbox = gr.Textbox(
+                            label="Input Folder",
+                            placeholder="Enter path to input folder",
+                            interactive=True
+                        )
+                        output_segmented_folder = gr.Textbox(
+                            label="Output Segmented Images Folder",
+                            placeholder="Enter path to output segmented images folder",
+                            value="",
+                            interactive=True
+                        )
+                        output_masks_folder = gr.Textbox(
+                            label="Output Masks Folder",
+                            placeholder="Enter path to output masks folder",
+                            value="",
+                            interactive=True
+                        )
+                        skip_existing = gr.Checkbox(
+                            label="Skip Processing if Mask Exists",
+                            value=False,
+                            interactive=True
+                        )
+                        batch_text_prompt = gr.Textbox(
+                            label="Objects to segment",
+                            value="eye. lips. ear.",
+                            placeholder="Enter object to segment (lowercase, end with periods)",
+                            interactive=True
+                        )
+                        batch_negative_prompt = gr.Textbox(
+                            label="Objects to exclude (negative prompt)",
+                            value="",
+                            placeholder="e.g., nose. hair.",
+                            interactive=True
+                        )
+                        batch_sam3_confidence = gr.Slider(
+                            minimum=0.05,
+                            maximum=0.95,
+                            step=0.05,
+                            value=SAM3_DEFAULT_CONFIDENCE,
+                            label="SAM 3.1 Confidence Threshold",
+                            visible=initial_backend == BACKEND_SAM3,
+                            interactive=True,
+                        )
+                        with gr.Group(visible=initial_backend == BACKEND_SAM2) as batch_sam2_threshold_group:
+                            batch_box_threshold = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                step=0.05,
+                                value=0.35,
+                                label="Box Threshold (GroundingDINO)",
+                                interactive=True
+                            )
+                            batch_text_threshold = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                step=0.05,
+                                value=0.25,
+                                label="Text Threshold (GroundingDINO)",
+                                interactive=True
+                            )
+                        batch_size_input = gr.Number(
+                            label="Workers per GPU",
+                            value=1,
+                            precision=0,
+                            interactive=True,
+                            info="Each worker loads its own copy of the model."
+                        )
+                        gpu_ids_input = gr.Textbox(
+                            label="GPU IDs (comma-separated)",
+                            placeholder="e.g., 0,1",
+                            value="0",
+                            interactive=True
+                        )
+                    with gr.Column(scale=1):
+                        status_display = gr.HTML(
+                            label="Status Display",
+                            value="<div>Ready to start processing...</div>",
+                            padding=True,
+                        )
+                        batch_status = gr.Textbox(
+                            label="Processing Status",
+                            interactive=False,
+                            max_lines=10,
+                            buttons=["copy"],
+                        )
+                        error_display = gr.Textbox(
+                            label="Errors",
+                            interactive=False,
+                            visible=False
+                        )
+                        with gr.Row():
+                            batch_run_button = gr.Button(
+                                "Start Batch Processing",
+                                variant="primary"
+                            )
+                            stop_batch_button = gr.Button(
+                                "Stop Processing",
+                                variant="stop",
+                                interactive=False
+                            )
+                        clear_button = gr.Button("Clear Status")
+
+        # ---------------------------------------------------------------- #
+        # Backend switching
+        # ---------------------------------------------------------------- #
+        def on_backend_change(backend):
+            is_sam3 = backend == BACKEND_SAM3
+            return (
+                gr.update(visible=is_sam3),        # sam3_confidence
+                gr.update(visible=not is_sam3),    # sam2_threshold_group
+                gr.update(visible=is_sam3),        # batch_sam3_confidence
+                gr.update(visible=not is_sam3),    # batch_sam2_threshold_group
+            )
+
+        backend_selector.change(
+            fn=on_backend_change,
+            inputs=backend_selector,
+            outputs=[
+                sam3_confidence,
+                sam2_threshold_group,
+                batch_sam3_confidence,
+                batch_sam2_threshold_group,
+            ],
+            api_visibility="private",
+        )
 
         # Helper functions for UI updates
         def update_ui_status(msg):
@@ -995,7 +1350,6 @@ def create_gradio_interface():
                     stop_batch_button: gr.update(interactive=True)
                 }
 
-
         def clear_status():
             return {
                 status_display: gr.update(value="<div>Ready to start processing...</div>"),
@@ -1007,15 +1361,26 @@ def create_gradio_interface():
 
         def start_processing(input_folder_local, output_segmented_folder, output_masks_folder,
                             text_prompt, box_threshold, text_threshold, batch_size, gpu_ids_str,
-                            skip_existing, negative_prompt):
+                            skip_existing, negative_prompt, backend, sam3_conf):
             try:
                 if not input_folder_local or not os.path.exists(input_folder_local):
-                    return {
+                    yield {
                         error_display: gr.update(value="Input folder does not exist", visible=True),
                         batch_run_button: gr.update(interactive=True),
                         stop_batch_button: gr.update(interactive=False),
                         status_display: gr.update(value="<div>Ready to start processing...</div>")
                     }
+                    return
+
+                if not output_segmented_folder or not output_masks_folder:
+                    yield {
+                        error_display: gr.update(
+                            value="Please set both output folders", visible=True),
+                        batch_run_button: gr.update(interactive=True),
+                        stop_batch_button: gr.update(interactive=False),
+                        status_display: gr.update(value="<div>Ready to start processing...</div>")
+                    }
+                    return
 
                 # Create output directories
                 os.makedirs(output_segmented_folder, exist_ok=True)
@@ -1025,10 +1390,11 @@ def create_gradio_interface():
                     os.makedirs(negative_masks_folder, exist_ok=True)
 
                 # Update UI state
+                user_stop_requested.clear()
                 yield {
                     batch_run_button: gr.update(interactive=False),
                     stop_batch_button: gr.update(interactive=True),
-                    status_display: gr.update(value="<div>Initializing processing...</div>"),
+                    status_display: gr.update(value=f"<div>Initializing {backend}...</div>"),
                     error_display: gr.update(visible=False)
                 }
 
@@ -1042,18 +1408,23 @@ def create_gradio_interface():
                         text_prompt,
                         box_threshold,
                         text_threshold,
-                        int(batch_size),
-                        [int(x.strip()) for x in gpu_ids_str.split(',')],
+                        max(1, int(batch_size)),
+                        [int(x.strip()) for x in gpu_ids_str.split(',') if x.strip()],
                         status_queue,
                         skip_existing,
-                        negative_prompt
+                        negative_prompt,
+                        backend,
+                        float(sam3_conf)
                     )
                 )
                 processing_thread.start()
 
+                saw_terminal_status = False
                 while processing_thread.is_alive():
                     try:
                         status = status_queue.get(timeout=1)
+                        if status.startswith("COMPLETED:"):
+                            saw_terminal_status = True
                         if status.startswith("STOPPED:"):
                             yield {
                                 status_display: gr.update(value="<div style='color: orange;'>Processing stopped by user</div>"),
@@ -1072,7 +1443,7 @@ def create_gradio_interface():
                     final_status = status_queue.get(timeout=5)
                     yield update_ui_status(final_status)
                 except queue.Empty:
-                    if stop_processing.value:
+                    if user_stop_requested.is_set() and not saw_terminal_status:
                         yield {
                             status_display: gr.update(value="<div style='color: orange;'>Processing stopped by user</div>"),
                             batch_status: gr.update(value="Processing stopped by user"),
@@ -1105,18 +1476,19 @@ def create_gradio_interface():
         def stop_processing_handler():
             global stop_processing
             try:
+                user_stop_requested.set()
                 if stop_processing is not None:
                     stop_processing.value = True
-                    return {
-                        status_display: gr.update(value="<div style='color: orange;'>Stopping processing...</div>"),
-                        batch_status: gr.update(value="Stopping processing... Please wait for current tasks to complete."),
-                        stop_batch_button: gr.update(interactive=False),
-                        error_display: gr.update(visible=False),
-                        batch_run_button: gr.update(interactive=False)
-                    }
+                return {
+                    status_display: gr.update(value="<div style='color: orange;'>Stopping processing...</div>"),
+                    batch_status: gr.update(value="Stopping processing... Please wait for current tasks to complete."),
+                    stop_batch_button: gr.update(interactive=False),
+                    error_display: gr.update(visible=False),
+                    batch_run_button: gr.update(interactive=False)
+                }
             except Exception as e:
                 return {
-                    status_display: gr.update(value="<div style='color: red;'>Error while stopping: {str(e)}</div>"),
+                    status_display: gr.update(value=f"<div style='color: red;'>Error while stopping: {str(e)}</div>"),
                     batch_status: gr.update(value=f"Error while stopping: {str(e)}"),
                     error_display: gr.update(visible=False),
                     batch_run_button: gr.update(interactive=True),
@@ -1124,15 +1496,23 @@ def create_gradio_interface():
                 }
 
         # Event handlers for single image processing
-        def process_single_image(input_image, prompt, negative_prompt, box_threshold, text_threshold, save_mask):
+        def process_single_image(input_image, prompt, negative_prompt, box_threshold,
+                                 text_threshold, save_mask, backend, sam3_conf,
+                                 progress=gr.Progress()):
+            if input_image is None:
+                return (
+                    None, None, "", gr.update(visible=False, value=None), [],
+                    "⚠️ Please upload an image first.",
+                )
+            if not prompt or not prompt.strip():
+                return (
+                    None, None, "", gr.update(visible=False, value=None), [],
+                    "⚠️ Please enter at least one object to segment.",
+                )
             try:
-                # Initialize models for single image processing
-                local_sam2_model = build_sam2(SAM2_MODEL_CONFIG, SAM2_CHECKPOINT, device=DEVICE)
-                local_sam2_predictor = SAM2ImagePredictor(local_sam2_model)
-                local_grounding_model = load_model(
-                    model_config_path=GROUNDING_DINO_CONFIG,
-                    model_checkpoint_path=GROUNDING_DINO_CHECKPOINT,
-                    device=DEVICE
+                progress(0.1, desc=f"Loading {backend}")
+                sam2_predictor, grounding_model, sam3_predictor = get_single_image_models(
+                    backend
                 )
 
                 # Create negative masks directory if needed
@@ -1140,22 +1520,45 @@ def create_gradio_interface():
                 if negative_prompt and negative_prompt.strip():
                     negative_masks_dir = NEGATIVE_MASKS_DIR
                     os.makedirs(negative_masks_dir, exist_ok=True)
-                    btn_open_neg_masks.visible = True
-                    output_negative_mask.visible = True
 
+                progress(0.4, desc="Segmenting")
+                detections_out = []
                 output_img, mask_img, mask_coords, _, negative_mask = process_image(
                     input_image, prompt, box_threshold, text_threshold, save_mask,
-                    local_sam2_predictor, local_grounding_model, OUTPUT_DIR, MASKS_DIR,
-                    None, None, None, negative_prompt=negative_prompt, negative_masks_dir=negative_masks_dir
+                    sam2_predictor, grounding_model, OUTPUT_DIR, MASKS_DIR,
+                    None, None, None, negative_prompt=negative_prompt,
+                    negative_masks_dir=negative_masks_dir,
+                    backend=backend, sam3_predictor=sam3_predictor,
+                    sam3_confidence=float(sam3_conf),
+                    detections_out=detections_out,
                 )
-                
-                # Show negative mask UI elements if negative mask exists
-                neg_mask_visible = negative_mask is not None
-                
-                return output_img, mask_img, str(mask_coords), gr.update(visible=neg_mask_visible), negative_mask, gr.update(visible=neg_mask_visible)
+
+                progress(0.9, desc="Building report")
+                rows = detections_to_rows(detections_out)
+
+                if not detections_out:
+                    summary = (
+                        f"No **{prompt}** found with {backend}. Try lowering the "
+                        "threshold or rephrasing the concept."
+                    )
+                else:
+                    summary = f"✅ Segmented **{len(detections_out)}** instance(s) with **{backend}**."
+
+                return (
+                    output_img,
+                    mask_img,
+                    str(mask_coords),
+                    gr.update(value=negative_mask, visible=negative_mask is not None),
+                    rows,
+                    summary,
+                )
 
             except Exception as e:
-                return None, None, f"Error: {str(e)}", gr.update(visible=False), None, gr.update(visible=False)
+                return (
+                    None, None, f"Error: {str(e)}",
+                    gr.update(visible=False, value=None), [],
+                    f"❌ {type(e).__name__}: {e}",
+                )
 
         # Wire up all event handlers
         batch_run_button.click(
@@ -1170,7 +1573,9 @@ def create_gradio_interface():
                 batch_size_input,
                 gpu_ids_input,
                 skip_existing,
-                batch_negative_prompt
+                batch_negative_prompt,
+                backend_selector,
+                batch_sam3_confidence
             ],
             outputs=[
                 status_display,
@@ -1178,7 +1583,8 @@ def create_gradio_interface():
                 error_display,
                 batch_run_button,
                 stop_batch_button
-            ]
+            ],
+            api_name="batch_segment"
         )
 
         stop_batch_button.click(
@@ -1189,7 +1595,8 @@ def create_gradio_interface():
                 error_display,
                 batch_run_button,
                 stop_batch_button
-            ]
+            ],
+            api_visibility="private"
         )
 
         clear_button.click(
@@ -1200,7 +1607,8 @@ def create_gradio_interface():
                 error_display,
                 batch_run_button,
                 stop_batch_button
-            ]
+            ],
+            api_visibility="private"
         )
 
         run_button.click(
@@ -1211,25 +1619,27 @@ def create_gradio_interface():
                 negative_prompt,
                 box_threshold,
                 text_threshold,
-                gr.Checkbox(True, label="Save Mask")
+                save_mask_checkbox,
+                backend_selector,
+                sam3_confidence
             ],
             outputs=[
                 output_image,
                 output_mask,
                 mask_coordinates_output,
-                btn_open_neg_masks,
                 output_negative_mask,
-                output_negative_mask
-            ]
+                detections_table,
+                single_status
+            ],
+            api_name="segment_image"
         )
 
     return interface
 
+
 if __name__ == "__main__":
+    args = parse_args()
     try:
-        # Parse command line arguments
-        args = parse_args()
-        
         # Try to set start method
         multiprocessing.set_start_method('spawn')
     except RuntimeError:
@@ -1241,6 +1651,13 @@ if __name__ == "__main__":
         globals()['Value'] = ctx.Value
         globals()['Lock'] = ctx.Lock
         globals()['Manager'] = ctx.Manager
-    
+
     demo = create_gradio_interface()
-    demo.launch(share=args.share, inbrowser=True)
+    # Gradio 6: theme/css belong to launch(), not to the Blocks constructor.
+    demo.launch(
+        share=args.share,
+        inbrowser=not args.no_browser,
+        server_port=args.server_port,
+        server_name=args.server_name,
+        theme=gr.themes.Ocean(),
+    )

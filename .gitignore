@@ -1,9 +1,11 @@
 outputs
 old_codes
 generated_masks
+generated_negative_masks
 models
-GroundingDINO
 venv
 clip_seg
 sha256_cache.json
 verified_files_cache.json
+__pycache__/
+*.py[cod]

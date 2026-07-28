@@ -1,3 +1,4 @@
+# yolo26x.pt (80 classes)
 Class ID: 0, Class Name: person
 Class ID: 1, Class Name: bicycle
 Class ID: 2, Class Name: car
@@ -78,3 +79,8 @@ Class ID: 76, Class Name: scissors
 Class ID: 77, Class Name: teddy bear
 Class ID: 78, Class Name: hair drier
 Class ID: 79, Class Name: toothbrush
+
+# yolov12l-face.pt (1 classes)
+Class ID: 0, Class Name: face
+
+# Selected in the app as 'yolov12l-face.pt' (the whole model is the face detector).

@@ -108,16 +108,99 @@ debug = False
 
 import os
 
-# Import SAM2 functions and constants
+# Import the segmentation backends (SAM 3.1 and the legacy SAM 2.1 + GroundingDINO)
 from SAM_Segmenter import (
-    build_sam2, BASE_MODEL_DIR, GROUNDING_DINO_CONFIG, GROUNDING_DINO_CHECKPOINT, SAM2_CHECKPOINT, SAM2_MODEL_CONFIG, SAM2ImagePredictor, load_model,
-    process_image as sam2_process_image
+    BACKEND_SAM2,
+    BACKEND_SAM3,
+    BASE_MODEL_DIR,
+    GROUNDING_DINO_CHECKPOINT,
+    GROUNDING_DINO_CONFIG,
+    SAM2_CHECKPOINT,
+    SAM2_MODEL_CONFIG,
+    SAM3_DEFAULT_CONFIDENCE,
+    available_backends,
+    load_backend_models,
+    process_image as sam_process_image,
+    sam2_status,
+    sam3_status,
 )
+import sam3_backend
 
 Image.MAX_IMAGE_PIXELS = None
 
 os.environ['YOLO_AUTOINSTALL'] = '0'
 os.environ['GRADIO_ANALYTICS_ENABLED'] = 'False'
+
+# --- Detection methods offered by the Image Cropper / Extract Faces tabs ---
+DETECTION_YOLO = "YOLO (class list)"
+DETECTION_SAM3 = BACKEND_SAM3
+DETECTION_SAM2 = BACKEND_SAM2
+
+# --- Which detected instance a text prompt should crop around ---
+REGION_BEST = "Best instance"
+REGION_UNION = "All instances (union)"
+REGION_CHOICES = [REGION_BEST, REGION_UNION]
+
+
+def bbox_from_detections(detections, region_mode, img_width, img_height):
+    """Turn backend detections into one crop box, or None.
+
+    ``Best instance`` uses the highest-scoring detection, which matches how the
+    YOLO path picks a single box. ``All instances (union)`` spans every match.
+    """
+    if not detections:
+        return None
+    if region_mode == REGION_BEST:
+        best = max(detections, key=lambda d: d.score)
+        boxes = [best.box.xyxy]
+    else:
+        boxes = [d.box.xyxy for d in detections]
+    x1 = max(0, min(int(b[0]) for b in boxes))
+    y1 = max(0, min(int(b[1]) for b in boxes))
+    x2 = min(img_width, max(int(b[2]) for b in boxes))
+    y2 = min(img_height, max(int(b[3]) for b in boxes))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [x1, y1, x2, y2]
+
+
+# --- YOLO detectors shipped in models/ ---
+YOLO_GENERAL_MODEL = os.path.join(BASE_MODEL_DIR, "yolo26x.pt")
+YOLO_FACE_MODEL = os.path.join(BASE_MODEL_DIR, "yolov12l-face.pt")
+# Selecting this entry in the class dropdown swaps in the dedicated face detector.
+FACE_MODEL_CHOICE = "yolov12l-face.pt"
+
+
+def detection_methods():
+    """Detection methods that can actually run right now."""
+    methods = [DETECTION_YOLO]
+    if sam3_status() is None:
+        methods.append(DETECTION_SAM3)
+    if sam2_status() is None:
+        methods.append(DETECTION_SAM2)
+    return methods
+
+
+def detection_status_html():
+    """Banner describing which detectors are loadable."""
+    rows = [
+        f"<li><b>{DETECTION_YOLO}</b>: "
+        + (
+            "<span style='color:#16a34a'>ready</span>"
+            if os.path.exists(YOLO_GENERAL_MODEL)
+            else f"<span style='color:#dc2626'>missing {YOLO_GENERAL_MODEL}</span>"
+        )
+        + "</li>"
+    ]
+    for name, problem in ((DETECTION_SAM3, sam3_status()), (DETECTION_SAM2, sam2_status())):
+        if problem is None:
+            rows.append(f"<li><b>{name}</b>: <span style='color:#16a34a'>ready</span></li>")
+        else:
+            rows.append(
+                f"<li><b>{name}</b>: <span style='color:#dc2626'>unavailable</span> "
+                f"<small>({problem})</small></li>"
+            )
+    return "<div><b>Detection backends</b><ul>" + "".join(rows) + "</ul></div>"
 
 img_formats = ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tiff', '.tif', '.webp', '.heic', '.raw',
 '.cr2', '.nef', '.arw', '.svg', '.ico', '.psd', '.ai', '.eps', '.pdf', '.indd',
@@ -142,7 +225,7 @@ YOLO_CLASSES = [
     'remote', 'keyboard', 'cell phone', 'microwave', 'oven',
     'toaster', 'sink', 'refrigerator', 'book', 'clock',
     'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush',
-    'yolov11l-face.pt'
+    FACE_MODEL_CHOICE
 ]
 
 def convert_image_for_jpeg(image):
@@ -346,7 +429,7 @@ def resize_bbox_to_dimensions(bbox, target_width, target_height, img_width, img_
     return [int(new_x1), int(new_y1), int(new_x2), int(new_y2)]
 
 
-def crop_images(input_folder, output_folder, aspect_ratios, yolo_folder, save_yolo, batch_size, gpu_ids, overwrite, selected_class, save_as_png, sam2_prompt, debug_mode=False, skip_no_detection=False, padding_value=0, padding_unit="percent"):
+def crop_images(input_folder, output_folder, aspect_ratios, yolo_folder, save_yolo, batch_size, gpu_ids, overwrite, selected_class, save_as_png, sam_prompt, debug_mode=False, skip_no_detection=False, padding_value=0, padding_unit="percent", detection_method=DETECTION_YOLO, sam3_confidence=SAM3_DEFAULT_CONFIDENCE, region_mode=REGION_UNION):
     try:
         # Set global debug flag
         global debug
@@ -363,6 +446,8 @@ def crop_images(input_folder, output_folder, aspect_ratios, yolo_folder, save_yo
         processed_count = manager.Value('i', 0)
         status_queue = manager.Queue()
         big_lock = manager.Lock()
+
+        detection_method = resolve_detection_method(detection_method, sam_prompt)
 
         # Get image files and filter existing ones
         image_files = [f for f in os.listdir(input_folder) if f.lower().endswith(img_formats)]
@@ -409,10 +494,11 @@ def crop_images(input_folder, output_folder, aspect_ratios, yolo_folder, save_yo
                         args=(
                             gpu_id, worker_id, tasks, input_folder, output_folder,
                             yolo_folder, aspect_ratios, save_yolo, overwrite,
-                            selected_class, save_as_png, sam2_prompt, results_queue,
+                            selected_class, save_as_png, sam_prompt, results_queue,
                             processed_files_queue, processed_count, stop_processing,
                             status_queue, big_lock, debug_mode, skip_no_detection,
-                            padding_value, padding_unit
+                            padding_value, padding_unit, detection_method,
+                            sam3_confidence, region_mode
                         )
                     )
                     p.start()
@@ -542,8 +628,13 @@ def try_reach_aspect_ratio(bbox, target_aspect, original_width, original_height,
     return False, best_bbox, best_percentage
 
 def process_image(args):
-    filename, input_folder, output_folder, aspect_ratios, yolo_folder, save_yolo, overwrite, selected_class, save_as_png, sam2_prompt, model, sam2_predictor, grounding_model, debug_mode, skip_no_detection, padding_value, padding_unit = args
-    
+    (filename, input_folder, output_folder, aspect_ratios, yolo_folder, save_yolo,
+     overwrite, selected_class, save_as_png, sam_prompt, model, sam2_predictor,
+     grounding_model, debug_mode, skip_no_detection, padding_value, padding_unit,
+     detection_method, sam3_predictor, sam3_confidence, region_mode) = args
+
+    use_text_prompt = detection_method != DETECTION_YOLO and bool(sam_prompt)
+
     # Set debug flag at the start of the function
     debug = debug_mode
     def parse_aspect_ratios(aspect_ratios):
@@ -598,15 +689,16 @@ def process_image(args):
             if debug:
                 logging.critical(f"1. Original image size: {original_width}x{original_height}")
 
-            # SAM2 Processing
-            if sam2_prompt:
+            # Text-prompted segmentation (SAM 3.1, or SAM 2.1 + GroundingDINO)
+            if use_text_prompt:
                 if debug:
-                    logging.critical("\n=== SAM2 Processing ===")
-                    logging.critical(f"6. Input array shape to SAM2: {img_array.shape}")
-                
-                segmented_image, mask_image, mask_coordinates, _, _ = sam2_process_image(
+                    logging.critical(f"\n=== {detection_method} Processing ===")
+                    logging.critical(f"6. Input array shape: {img_array.shape}")
+
+                detections = []
+                segmented_image, mask_image, mask_coordinates, _, _ = sam_process_image(
                     img_array,
-                    sam2_prompt,
+                    sam_prompt,
                     0.35,
                     0.25,
                     True,
@@ -617,15 +709,30 @@ def process_image(args):
                     None,
                     None,
                     None,
-                    img_path
+                    img_path,
+                    backend=detection_method,
+                    sam3_predictor=sam3_predictor,
+                    sam3_confidence=sam3_confidence,
+                    detections_out=detections,
                 )
-                
+
                 if debug:
                     logging.critical(f"7. Output segmented image shape: {segmented_image.shape}")
                 
                 segmented_pil = Image.fromarray(segmented_image)
-                
-                if mask_coordinates and len(mask_coordinates) > 0:
+
+                instance_bbox = bbox_from_detections(
+                    detections, region_mode, original_width, original_height
+                )
+                if instance_bbox is not None:
+                    bbox = instance_bbox
+                    if debug:
+                        logging.critical(
+                            f"10. {region_mode} bbox from {len(detections)} detection(s): {bbox}"
+                        )
+                        draw_debug_bbox(img_array, bbox, f"viz_initial_bbox_{filename}")
+                        save_bounded_region(img_array, bbox, f"initial_bbox_{filename}")
+                elif mask_coordinates and len(mask_coordinates) > 0:
                     if debug:
                         logging.critical(f"9. Number of coordinates: {len(mask_coordinates)}")
                         logging.critical(f"9.1. First few coordinates: {mask_coordinates[:5] if len(mask_coordinates) >= 5 else mask_coordinates}")
@@ -668,7 +775,7 @@ def process_image(args):
                     if debug:
                         logging.critical("No mask coordinates found")
                     if skip_no_detection:
-                        return f"Skipped {filename} (no SAM2 detection)", 0, 0
+                        return f"Skipped {filename} (no {detection_method} detection)", 0, 0
                     else:
                         return f"No segmentation found for {filename}", 0, 1
 
@@ -689,7 +796,7 @@ def process_image(args):
                 
                 # If no exact match, try finding 'face' class or use first detection for face models
                 if not class_detections and detections is not None and len(detections) > 0:
-                    # Check if this is a face-specific model (like yolov11l-face.pt)
+                    # Check if this is a face-specific model (like yolov12l-face.pt)
                     face_classes = [box for box in detections if 'face' in model.names[int(box.cls)].lower()]
                     if face_classes:
                         class_detections = face_classes
@@ -811,7 +918,7 @@ def process_image(args):
                 yolo_save_path = os.path.join(yolo_folder, os.path.splitext(filename)[0] + ('.png' if save_as_png else '.jpg'))
                 
                 try:
-                    if sam2_prompt:
+                    if use_text_prompt:
                         if save_as_png:
                             segmented_pil.save(yolo_save_path, format='PNG')
                         else:
@@ -886,7 +993,7 @@ def resize_image(args):
                 new_image.paste(resized_image, position)
                 resized_image = new_image
             else:
-                if not face_detected:
+                if not face_detected and face_model_path and os.path.exists(face_model_path):
                     face_model = YOLO(face_model_path)
                     results = face_model(input_path)
                     detections = results[0].boxes
@@ -941,7 +1048,7 @@ def resize_image(args):
 
 def resize_images(input_folder, output_folder, resolutions, save_as_png, num_threads=1, overwrite=False, no_crop=False):
     resolutions = [tuple(map(int, res.strip().split('x'))) for res in resolutions.split(',')]
-    face_model_path = "models/face_yolov9c.pt"
+    face_model_path = YOLO_FACE_MODEL
 
     image_paths = []
     for resolution in resolutions:
@@ -1076,104 +1183,6 @@ def rename_files(folder_path, start_number):
     yield from assign_random_names(folder_path)
     yield from rename_files_sequentially(folder_path, start_number)
     yield "Renaming complete!"
-
-def process_image_face(args):
-    input_path, output_root, padding, save_as_png, face_model = args
-    try:
-        with Image.open(input_path) as img:
-            png_path = os.path.splitext(input_path)[0] + '_temp.png'
-            img.save(png_path, 'PNG')
-
-        image = cv2.imread(png_path)
-
-        if image is None:
-            raise ValueError(f"Could not read image {input_path} even after conversion to PNG")
-
-        results = face_model(png_path)
-        detections = results[0].boxes
-
-        if len(detections) == 0:
-            os.remove(png_path)
-            return f"No face detected in {input_path}", 0, 1
-
-        face = detections[0]
-        x1, y1, x2, y2 = map(int, face.xyxy[0].tolist())
-
-        x1 = max(0, x1 - padding)
-        y1 = max(0, y1 - padding)
-        x2 = min(image.shape[1], x2 + padding)
-        y2 = min(image.shape[0], y2 + padding)
-
-        face_image = image[y1:y2, x1:x2]
-
-        os.makedirs(output_root, exist_ok=True)
-        output_filename = os.path.splitext(os.path.basename(input_path))[0] + ('.png' if save_as_png else '.jpg')
-        output_path = os.path.join(output_root, output_filename)
-
-        if save_as_png:
-            cv2.imwrite(output_path, face_image)
-        else:
-            cv2.imwrite(output_path, face_image, [int(cv2.IMWRITE_JPEG_QUALITY), 100])
-
-        os.remove(png_path)
-        return f"Processed: {input_path}", 1, 0
-    except Exception as e:
-        if 'png_path' in locals():
-            os.remove(png_path)
-        return f"Error processing {input_path}: {e}", 0, 0
-
-def extract_faces(input_folder, output_folder, padding, save_as_png, num_threads):
-    face_model = YOLO("models/face_yolov9c.pt")
-
-    image_paths = [os.path.join(input_folder, fname) for fname in os.listdir(input_folder) if fname.lower().endswith(img_formats)]
-    total_images = len(image_paths)
-    processed_count = 0
-    skipped_count = 0
-    start_time = time.time()
-    lock = threading.Lock()
-
-    def update_progress(processed, skipped):
-        nonlocal processed_count, skipped_count
-        with lock:
-            processed_count += processed
-            skipped_count += skipped
-            return processed_count + skipped_count
-
-    # Reset cancellation state and prepare for new processing
-    processing_state.reset()
-    progress_bar = tqdm(total=total_images, unit='image', desc="Extracting faces", file=sys.stdout)
-
-    with ProcessPoolExecutor(max_workers=num_threads) as executor:
-        processing_state.set_executor(executor)
-        futures = [executor.submit(process_image_face, (path, output_folder, padding, save_as_png, face_model)) for path in image_paths]
-        for future in as_completed(futures):
-            if processing_state.is_cancelled():
-                yield "Face extraction cancelled by user."
-                # Cancel remaining futures
-                for f in futures:
-                    f.cancel()
-                break
-            result, processed, skipped = future.result()
-            progress_bar.update(processed + skipped)
-            total_processed = update_progress(processed, skipped)
-            elapsed_time = time.time() - start_time
-            images_per_second = total_processed / elapsed_time if elapsed_time > 0 else 0
-            images_left = total_images - total_processed
-            eta_seconds = images_left / images_per_second if images_per_second > 0 else 0
-            eta_str = time.strftime("%H:%M:%S", time.gmtime(eta_seconds))
-
-            progress_msg = f"Processed: {processed_count}, Skipped: {skipped_count}, Total: {total_processed}/{total_images} images. ETA: {eta_str}"
-            print(progress_msg)
-            yield progress_msg
-
-            if total_processed >= total_images:
-                break
-
-    progress_bar.close()
-    total_time = time.time() - start_time
-    completion_msg = f"Face extraction complete! Processed: {processed_count}, Skipped: {skipped_count}, Total: {total_processed}/{total_images} images in {time.strftime('%H:%M:%S', time.gmtime(total_time))}"
-    print(completion_msg)
-    yield completion_msg
 
 def calculate_color_hash(img, bins=32):
     """Calculates a color histogram hash for an image."""
@@ -1554,68 +1563,86 @@ class UnionFind:
             if self.rank[root_x] == self.rank[root_y]:
                 self.rank[root_x] += 1
 
-def initialize_sam2_models(device):
+def initialize_yolo_models(device, selected_class=FACE_MODEL_CHOICE):
     try:
-        sam2_model = build_sam2(SAM2_MODEL_CONFIG, SAM2_CHECKPOINT, device=device)
-        sam2_predictor = SAM2ImagePredictor(sam2_model)
-        grounding_model = load_model(
-            model_config_path=GROUNDING_DINO_CONFIG,
-            model_checkpoint_path=GROUNDING_DINO_CHECKPOINT,
-            device=device
-        )
-        return {
-            'sam2_predictor': sam2_predictor,
-            'grounding_model': grounding_model
-        }
-    except Exception as e:
-        raise Exception(f"Failed to initialize SAM2 models: {str(e)}")
-
-def initialize_yolo_models(device, selected_class="yolov11l-face.pt"):
-    try:
-        # Use specific face model if selected
-        if selected_class == "yolov11l-face.pt":
-            model = YOLO("models/yolov11l-face.pt")
-        else:
-            model = YOLO("models/yolo11x.pt")
+        # Use the dedicated face detector when the face entry is selected
+        model_path = YOLO_FACE_MODEL if selected_class == FACE_MODEL_CHOICE else YOLO_GENERAL_MODEL
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"{model_path} not found. Run HF_model_downloader_img_process.py to fetch it."
+            )
+        model = YOLO(model_path)
         model.to(device)
         return {'yolo_model': model}
     except Exception as e:
         raise Exception(f"Failed to initialize YOLO model: {str(e)}")
 
-def process_single_image(image_path, input_folder, output_folder, yolo_folder, 
+
+def initialize_detection_models(detection_method, device, selected_class=FACE_MODEL_CHOICE):
+    """Load exactly the models the chosen detection method needs.
+
+    Returns a dict with ``yolo_model``, ``sam2_predictor``, ``grounding_model``
+    and ``sam3_predictor`` keys (unused ones are None).
+    """
+    models = {
+        'yolo_model': None,
+        'sam2_predictor': None,
+        'grounding_model': None,
+        'sam3_predictor': None,
+    }
+    if detection_method == DETECTION_YOLO:
+        models.update(initialize_yolo_models(device, selected_class))
+        return models
+    try:
+        sam2_predictor, grounding_model, sam3_predictor = load_backend_models(
+            detection_method, device
+        )
+    except Exception as e:
+        raise Exception(f"Failed to initialize {detection_method}: {str(e)}")
+    models['sam2_predictor'] = sam2_predictor
+    models['grounding_model'] = grounding_model
+    models['sam3_predictor'] = sam3_predictor
+    return models
+
+
+def resolve_detection_method(detection_method, text_prompt):
+    """Normalise the UI selection into a method the workers understand.
+
+    Text-prompted methods fall back to YOLO when no prompt was typed, which
+    keeps the old "leave the prompt empty to use YOLO" behaviour working.
+    """
+    if not detection_method:
+        detection_method = DETECTION_SAM3 if text_prompt else DETECTION_YOLO
+    if detection_method != DETECTION_YOLO and not (text_prompt and str(text_prompt).strip()):
+        return DETECTION_YOLO
+    return detection_method
+
+def process_single_image(image_path, input_folder, output_folder, yolo_folder,
                         aspect_ratios, save_yolo, overwrite, selected_class,
-                        save_as_png, sam2_prompt, models, device, debug_mode, skip_no_detection,
-                        padding_value, padding_unit):
+                        save_as_png, sam_prompt, models, device, debug_mode, skip_no_detection,
+                        padding_value, padding_unit, detection_method=DETECTION_YOLO,
+                        sam3_confidence=SAM3_DEFAULT_CONFIDENCE, region_mode=REGION_UNION):
     try:
         filename = os.path.basename(image_path)
         aspect_ratios = [tuple(map(int, ar.strip().split('x'))) for ar in aspect_ratios.split(',')]
-        
-        if sam2_prompt:
-            sam2_predictor = models['sam2_predictor']
-            grounding_model = models['grounding_model']
-            result = process_image((
-                filename, input_folder, output_folder, aspect_ratios,
-                yolo_folder, save_yolo, overwrite, selected_class,
-                save_as_png, sam2_prompt, None, sam2_predictor, grounding_model, debug_mode, skip_no_detection,
-                padding_value, padding_unit
-            ))
-        else:
-            yolo_model = models['yolo_model']
-            result = process_image((
-                filename, input_folder, output_folder, aspect_ratios,
-                yolo_folder, save_yolo, overwrite, selected_class,
-                save_as_png, None, yolo_model, None, None, debug_mode, skip_no_detection,
-                padding_value, padding_unit
-            ))
-        
-        return result
+
+        return process_image((
+            filename, input_folder, output_folder, aspect_ratios,
+            yolo_folder, save_yolo, overwrite, selected_class,
+            save_as_png, sam_prompt, models.get('yolo_model'),
+            models.get('sam2_predictor'), models.get('grounding_model'),
+            debug_mode, skip_no_detection, padding_value, padding_unit,
+            detection_method, models.get('sam3_predictor'), sam3_confidence,
+            region_mode
+        ))
     except Exception as e:
         raise Exception(f"Error processing {image_path}: {str(e)}")
 
-def process_single_image_with_stop_check(image_path, input_folder, output_folder, yolo_folder, 
+def process_single_image_with_stop_check(image_path, input_folder, output_folder, yolo_folder,
                                        aspect_ratios, save_yolo, overwrite, selected_class,
-                                       save_as_png, sam2_prompt, models, device, stop_processing, debug_mode, skip_no_detection,
-                                       padding_value, padding_unit):
+                                       save_as_png, sam_prompt, models, device, stop_processing, debug_mode, skip_no_detection,
+                                       padding_value, padding_unit, detection_method=DETECTION_YOLO,
+                                       sam3_confidence=SAM3_DEFAULT_CONFIDENCE, region_mode=REGION_UNION):
     if stop_processing.value:
         return None
 
@@ -1624,8 +1651,8 @@ def process_single_image_with_stop_check(image_path, input_folder, output_folder
         result = process_single_image(
             image_path, input_folder, output_folder, yolo_folder,
             aspect_ratios, save_yolo, overwrite, selected_class,
-            save_as_png, sam2_prompt, models, device, debug_mode, skip_no_detection,
-            padding_value, padding_unit
+            save_as_png, sam_prompt, models, device, debug_mode, skip_no_detection,
+            padding_value, padding_unit, detection_method, sam3_confidence, region_mode
         )
         
         if stop_processing.value:
@@ -1638,11 +1665,12 @@ def process_single_image_with_stop_check(image_path, input_folder, output_folder
             raise Exception(f"Error processing {image_path}: {str(e)}")
         return None
 
-def worker_process(gpu_id, worker_id, tasks, input_folder, output_folder, yolo_folder, 
-                  aspect_ratios, save_yolo, overwrite, selected_class, save_as_png, 
-                  sam2_prompt, results_queue, processed_files_queue, processed_count, 
+def worker_process(gpu_id, worker_id, tasks, input_folder, output_folder, yolo_folder,
+                  aspect_ratios, save_yolo, overwrite, selected_class, save_as_png,
+                  sam_prompt, results_queue, processed_files_queue, processed_count,
                   stop_processing, status_queue, big_lock, debug_mode, skip_no_detection,
-                  padding_value, padding_unit):
+                  padding_value, padding_unit, detection_method=DETECTION_YOLO,
+                  sam3_confidence=SAM3_DEFAULT_CONFIDENCE, region_mode=REGION_UNION):
 
     try:
         global debug
@@ -1655,13 +1683,10 @@ def worker_process(gpu_id, worker_id, tasks, input_folder, output_folder, yolo_f
                 return
 
         device = f"cuda:{gpu_id}"
-        status_queue.put(f"Worker {worker_id} starting on GPU {gpu_id}")
+        status_queue.put(f"Worker {worker_id} starting on GPU {gpu_id} with {detection_method}")
 
         try:
-            if sam2_prompt:
-                models = initialize_sam2_models(device)
-            else:
-                models = initialize_yolo_models(device, selected_class)
+            models = initialize_detection_models(detection_method, device, selected_class)
         except Exception as e:
             status_queue.put(f"ERROR:Failed to initialize models on GPU {gpu_id}: {str(e)}")
             return
@@ -1680,8 +1705,9 @@ def worker_process(gpu_id, worker_id, tasks, input_folder, output_folder, yolo_f
                     result = process_single_image_with_stop_check(
                         image_path, input_folder, output_folder, yolo_folder,
                         aspect_ratios, save_yolo, overwrite, selected_class,
-                        save_as_png, sam2_prompt, models, device, stop_processing, debug, skip_no_detection,
-                        padding_value, padding_unit
+                        save_as_png, sam_prompt, models, device, stop_processing, debug, skip_no_detection,
+                        padding_value, padding_unit, detection_method, sam3_confidence,
+                        region_mode
                     )
 
                     if stop_processing.value:
@@ -1772,57 +1798,34 @@ def cancel_duplicates_handler():
     time.sleep(1)
     return "⚠️ Duplicate detection cancelled."
 
-def process_single_image_process(image_path, input_folder, output_folder, yolo_folder, 
-                                 aspect_ratios, save_yolo, overwrite, selected_class,
-                                 save_as_png, sam2_prompt, models, device, debug_mode, skip_no_detection=False):
-    try:
-        filename = os.path.basename(image_path)
-        aspect_ratios = [tuple(map(int, ar.strip().split('x'))) for ar in aspect_ratios.split(',')]
-        
-        if sam2_prompt:
-            sam2_predictor = models['sam2_predictor']
-            grounding_model = models['grounding_model']
-            result = process_image((
-                filename, input_folder, output_folder, aspect_ratios,
-                yolo_folder, save_yolo, overwrite, selected_class,
-                save_as_png, sam2_prompt, None, sam2_predictor, grounding_model, debug_mode, skip_no_detection,
-                padding_value, padding_unit
-            ))
-        else:
-            yolo_model = models['yolo_model']
-            result = process_image((
-                filename, input_folder, output_folder, aspect_ratios,
-                yolo_folder, save_yolo, overwrite, selected_class,
-                save_as_png, None, yolo_model, None, None, debug_mode, skip_no_detection,
-                padding_value, padding_unit
-            ))
-        
-        return result
-    except Exception as e:
-        raise Exception(f"Error processing {image_path}: {str(e)}")
-
-def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_predictor, grounding_model, debug_mode=False):
+def detect_face_or_object(img_array, selected_class, sam_prompt, model, sam2_predictor,
+                          grounding_model, debug_mode=False,
+                          detection_method=DETECTION_YOLO, sam3_predictor=None,
+                          sam3_confidence=SAM3_DEFAULT_CONFIDENCE,
+                          region_mode=REGION_BEST):
     """
-    Shared detection function that can be used by both Image Cropper and Extract Faces tabs.
+    Shared detection function used by both the Image Cropper and Extract Faces tabs.
     Returns bbox coordinates or None if no detection found.
     """
     debug = debug_mode
     original_height, original_width = img_array.shape[:2]
-    
-    if sam2_prompt:
+    use_text_prompt = detection_method != DETECTION_YOLO and bool(sam_prompt)
+
+    if use_text_prompt:
         if debug:
-            logging.critical("\n=== SAM2 Detection ===")
-            logging.critical(f"Input array shape to SAM2: {img_array.shape}")
-        
-        # Create a temporary image path for SAM2 processing
+            logging.critical(f"\n=== {detection_method} Detection ===")
+            logging.critical(f"Input array shape: {img_array.shape}")
+
+        # Create a temporary image path (GroundingDINO reads the image from disk)
         temp_img = Image.fromarray(img_array)
         temp_path = f"temp_detection_{os.getpid()}.png"
         temp_img.save(temp_path)
-        
+
         try:
-            segmented_image, mask_image, mask_coordinates, _, _ = sam2_process_image(
+            detections = []
+            segmented_image, mask_image, mask_coordinates, _, _ = sam_process_image(
                 img_array,
-                sam2_prompt,
+                sam_prompt,
                 0.35,
                 0.25,
                 True,
@@ -1833,24 +1836,38 @@ def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_pr
                 None,
                 None,
                 None,
-                temp_path
+                temp_path,
+                backend=detection_method,
+                sam3_predictor=sam3_predictor,
+                sam3_confidence=sam3_confidence,
+                detections_out=detections,
             )
-            
+
+            instance_bbox = bbox_from_detections(
+                detections, region_mode, original_width, original_height
+            )
+            if instance_bbox is not None:
+                if debug:
+                    logging.critical(
+                        f"{region_mode} bbox from {len(detections)} detection(s): {instance_bbox}"
+                    )
+                return instance_bbox
+
             if mask_coordinates and len(mask_coordinates) > 0:
                 if debug:
-                    logging.critical(f"Number of SAM2 coordinates: {len(mask_coordinates)}")
+                    logging.critical(f"Number of mask coordinates: {len(mask_coordinates)}")
                 
                 try:
                     x_coords = [p[1] for p in mask_coordinates if len(p) >= 2]
                     y_coords = [p[0] for p in mask_coordinates if len(p) >= 2]
                 except (IndexError, TypeError) as e:
                     if debug:
-                        logging.critical(f"Error extracting SAM2 coordinates: {e}")
+                        logging.critical(f"Error extracting mask coordinates: {e}")
                     return None
                 
                 if len(x_coords) == 0 or len(y_coords) == 0:
                     if debug:
-                        logging.critical("Empty SAM2 coordinate arrays")
+                        logging.critical("Empty mask coordinate arrays")
                     return None
                 
                 bbox = [min(x_coords), min(y_coords), max(x_coords), max(y_coords)]
@@ -1859,7 +1876,7 @@ def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_pr
                 # Validate bbox dimensions
                 if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
                     if debug:
-                        logging.critical(f"Invalid SAM2 bbox dimensions: {bbox}")
+                        logging.critical(f"Invalid mask bbox dimensions: {bbox}")
                     return None
                 
                 # Ensure bbox is within image bounds
@@ -1869,12 +1886,12 @@ def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_pr
                 bbox[3] = min(original_height, bbox[3])
                 
                 if debug:
-                    logging.critical(f"SAM2 final bbox: {bbox}")
+                    logging.critical(f"{detection_method} final bbox: {bbox}")
                 
                 return bbox
             else:
                 if debug:
-                    logging.critical("No SAM2 mask coordinates found")
+                    logging.critical("No mask coordinates found")
                 return None
         finally:
             # Clean up temporary file
@@ -1888,8 +1905,8 @@ def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_pr
         results = model(img_array)
         detections = results[0].boxes
         
-        # Special handling for yolov11l-face.pt model
-        if selected_class == "yolov11l-face.pt":
+        # Special handling for the dedicated face model
+        if selected_class == FACE_MODEL_CHOICE:
             # For face model, take the first detection (all detections are faces)
             if len(detections) > 0:
                 bbox = detections[0].xyxy[0].tolist()
@@ -1920,45 +1937,41 @@ def detect_face_or_object(img_array, selected_class, sam2_prompt, model, sam2_pr
 
 def process_image_face_enhanced(args):
     """
-    Enhanced face extraction function that supports both YOLO and SAM2 detection methods.
+    Face/object extraction supporting YOLO, SAM 3.1 and SAM 2.1 + GroundingDINO.
     """
-    input_path, output_root, padding, save_as_png, selected_class, sam2_prompt, device, debug_mode = args
-    
+    (input_path, output_root, padding, save_as_png, selected_class, sam_prompt,
+     device, debug_mode, detection_method, sam3_confidence, region_mode) = args
+
     try:
         debug = debug_mode
         if debug:
             logging.critical(f"\n=== Enhanced Face Processing: {input_path} ===")
-        
+
         # Initialize models inside worker process to avoid serialization issues
-        if sam2_prompt:
-            if debug:
-                logging.critical("Initializing SAM2 models in worker process...")
-            models = initialize_sam2_models(device)
-            sam2_predictor = models.get('sam2_predictor')
-            grounding_model = models.get('grounding_model')
-            yolo_model = None
-        else:
-            if debug:
-                logging.critical("Initializing YOLO models in worker process...")
-            models = initialize_yolo_models(device, selected_class)
-            yolo_model = models.get('yolo_model')
-            sam2_predictor = None
-            grounding_model = None
-        
+        if debug:
+            logging.critical(f"Initializing {detection_method} in worker process...")
+        models = initialize_detection_models(detection_method, device, selected_class)
+
         # Load and convert image
         with Image.open(input_path) as img:
             if img.mode != 'RGB':
                 img = img.convert('RGB')
             img_array = np.array(img)
-        
+
         # Detect face/object using shared detection function
-        bbox = detect_face_or_object(img_array, selected_class, sam2_prompt, yolo_model, sam2_predictor, grounding_model, debug_mode)
-        
+        bbox = detect_face_or_object(
+            img_array, selected_class, sam_prompt, models.get('yolo_model'),
+            models.get('sam2_predictor'), models.get('grounding_model'), debug_mode,
+            detection_method=detection_method,
+            sam3_predictor=models.get('sam3_predictor'),
+            sam3_confidence=sam3_confidence,
+            region_mode=region_mode,
+        )
+
         if bbox is None:
-            detection_method = "SAM2" if sam2_prompt else "YOLO"
-            target = sam2_prompt if sam2_prompt else selected_class
+            target = sam_prompt if detection_method != DETECTION_YOLO else selected_class
             return f"No {target} detected with {detection_method} in {os.path.basename(input_path)}", 0, 1
-        
+
         # Apply padding
         x1, y1, x2, y2 = bbox
         img_height, img_width = img_array.shape[:2]
@@ -1996,15 +2009,16 @@ def process_image_face_enhanced(args):
             logging.critical(f"Error processing {input_path}: {str(e)}")
         return f"Error processing {os.path.basename(input_path)}: {str(e)}", 0, 1
 
-def extract_faces_enhanced(input_folder, output_folder, padding, save_as_png, num_threads, selected_class, sam2_prompt, device="cuda:0", debug_mode=False):
+def extract_faces_enhanced(input_folder, output_folder, padding, save_as_png, num_threads, selected_class, sam_prompt, device="cuda:0", debug_mode=False, detection_method=DETECTION_YOLO, sam3_confidence=SAM3_DEFAULT_CONFIDENCE, region_mode=REGION_BEST):
     """
-    Enhanced face extraction function that supports both YOLO and SAM2 detection methods.
+    Face/object extraction supporting YOLO, SAM 3.1 and SAM 2.1 + GroundingDINO.
     """
     try:
         debug = debug_mode
+        detection_method = resolve_detection_method(detection_method, sam_prompt)
         if debug:
-            logging.critical("Starting enhanced face extraction...")
-        
+            logging.critical(f"Starting enhanced face extraction with {detection_method}...")
+
         # Get image paths
         image_paths = [
             os.path.join(input_folder, fname) 
@@ -2038,7 +2052,7 @@ def extract_faces_enhanced(input_folder, output_folder, padding, save_as_png, nu
             futures = [
                 executor.submit(
                     process_image_face_enhanced,
-                    (path, output_folder, padding, save_as_png, selected_class, sam2_prompt, device, debug_mode)
+                    (path, output_folder, padding, save_as_png, selected_class, sam_prompt, device, debug_mode, detection_method, sam3_confidence, region_mode)
                 )
                 for path in image_paths
             ]
@@ -2063,8 +2077,7 @@ def extract_faces_enhanced(input_folder, output_folder, padding, save_as_png, nu
                     eta_seconds = images_left / images_per_second if images_per_second > 0 else 0
                     eta_str = time.strftime("%H:%M:%S", time.gmtime(eta_seconds))
                     
-                    detection_method = "SAM2" if sam2_prompt else "YOLO"
-                    target = sam2_prompt if sam2_prompt else selected_class
+                    target = sam_prompt if detection_method != DETECTION_YOLO else selected_class
                     
                     progress_msg = f"[{detection_method}] Processed: {processed_count}, Skipped: {skipped_count}, Total: {total_processed}/{total_images} images. Target: {target}, ETA: {eta_str}"
                     print(progress_msg)
@@ -2091,6 +2104,9 @@ def extract_faces_enhanced(input_folder, output_folder, padding, save_as_png, nu
 def main():
     parser = argparse.ArgumentParser(description="Ultimate Image Processing Toolkit by SECourses")
     parser.add_argument("--share", action="store_true", help="Create a publicly shareable link")
+    parser.add_argument("--server-port", type=int, default=None, help="Port to serve on (default: auto)")
+    parser.add_argument("--server-name", type=str, default=None, help="Host to bind to (default: 127.0.0.1)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a browser window on launch")
     args = parser.parse_args()
 
     try:
@@ -2103,19 +2119,45 @@ def main():
         globals()['Lock'] = ctx.Lock
         globals()['Manager'] = ctx.Manager
 
+    methods = detection_methods()
+    default_method = DETECTION_SAM3 if DETECTION_SAM3 in methods else DETECTION_YOLO
+
+    def method_visibility(method):
+        """(yolo class dropdown, text prompt, sam3 confidence, region) visibility."""
+        return (
+            gr.update(visible=method == DETECTION_YOLO),
+            gr.update(visible=method != DETECTION_YOLO),
+            gr.update(visible=method == DETECTION_SAM3),
+            gr.update(visible=method != DETECTION_YOLO),
+        )
+
     with gr.Blocks(title="Ultimate Image Processing Toolkit by SECourses") as demo:
-        gr.Markdown("# Ultimate Image Processing Toolkit by SECourses V28 > https://www.patreon.com/posts/120352012")
+        gr.Markdown(
+            "# Ultimate Image Processing Toolkit by SECourses V29 "
+            "> https://www.patreon.com/posts/120352012"
+        )
+
+        # --- Gradio 6 sidebar: model status, shared across every tab ---
+        with gr.Sidebar(label="Model status", open=False):
+            gr.Markdown("### Detection backends")
+            gr.HTML(value=detection_status_html(), padding=True)
+            gr.Markdown(
+                "**SAM 3.1** segments open-vocabulary concepts straight from a "
+                "short noun phrase. **YOLO** picks from the fixed class list. "
+                "**SAM 2.1 + GroundingDINO** is the previous two-stage pipeline."
+            )
+            gr.Markdown(f"Models folder:\n\n`{BASE_MODEL_DIR}`")
 
         with gr.Tabs():
             with gr.Tab("Image Cropper"):
                 gr.Markdown("""
                     ## Image Cropper
-                    - Crop images using YOLO object detection or SAM2 segmentation
+                    - Crop images using YOLO object detection, SAM 3.1 concept prompts, or SAM 2.1 + GroundingDINO
                     - Supports multi-GPU processing
-                    - Enables batch processing for both YOLO and SAM2
+                    - Enables batch processing for every detection method
                     - Progress tracking and stop functionality
                 """)
-    
+
                 with gr.Row():
                     with gr.Column(scale=1):
                         input_folder = gr.Textbox(
@@ -2132,13 +2174,13 @@ def main():
                             value="1024x1024"
                         )
                         yolo_folder = gr.Textbox(
-                            label="YOLO/SAM2 Detected Images Folder (Optional)",
+                            label="Detected/Segmented Images Folder (Optional)",
                             placeholder="Path for detected images output (optional)"
                         )
-            
+
                         with gr.Row():
                             save_yolo = gr.Checkbox(
-                                label="Save YOLO/SAM2 Detected Images",
+                                label="Save Detected/Segmented Images",
                                 value=False
                             )
                             save_as_png = gr.Checkbox(
@@ -2150,30 +2192,53 @@ def main():
                                 value=False
                             )
                             skip_no_detection = gr.Checkbox(
-                                label="Skip images with no SAM2 detection",
+                                label="Skip images with no detection",
                                 value=False
                             )
-            
+
+                        detection_method = gr.Radio(
+                            choices=methods,
+                            value=default_method,
+                            label="Detection Method",
+                            info="SAM 3.1 needs a text prompt; YOLO uses the class dropdown.",
+                        )
                         with gr.Row():
                             selected_class = gr.Dropdown(
                                 choices=YOLO_CLASSES,
-                                label="Select Detection Class (YOLO)",
+                                label="Detection Class (YOLO)",
                                 value="person",
-                                interactive=True
+                                interactive=True,
+                                visible=default_method == DETECTION_YOLO,
                             )
-                            sam2_prompt = gr.Textbox(
-                                label="SAM2 Prompt (Leave empty to use YOLO)",
-                                placeholder="e.g.: person. face. (end with periods)",
-                                interactive=True
+                            sam_prompt = gr.Textbox(
+                                label="Text Prompt",
+                                placeholder="e.g.: person. face. (separate concepts with periods)",
+                                interactive=True,
+                                visible=default_method != DETECTION_YOLO,
                             )
-            
+                        sam3_confidence = gr.Slider(
+                            minimum=0.05,
+                            maximum=0.95,
+                            step=0.05,
+                            value=SAM3_DEFAULT_CONFIDENCE,
+                            label="SAM 3.1 Confidence Threshold",
+                            visible=default_method == DETECTION_SAM3,
+                        )
+                        region_mode = gr.Radio(
+                            choices=REGION_CHOICES,
+                            value=REGION_UNION,
+                            label="Region to crop",
+                            info="Crop around the single best match, or around every match.",
+                            visible=default_method != DETECTION_YOLO,
+                        )
+
                         with gr.Row():
                             batch_size = gr.Slider(
                                 minimum=1,
                                 maximum=8,
                                 step=1,
                                 value=2,
-                                label="Batch Size per GPU"
+                                label="Workers per GPU"
                             )
                             gpu_ids = gr.Textbox(
                                 label="GPU IDs (comma-separated)",
@@ -2186,7 +2251,7 @@ def main():
                                     value=False,
                                     interactive=True
                                 )
-            
+
                         with gr.Row():
                             padding_value = gr.Slider(
                                 minimum=0,
@@ -2204,21 +2269,21 @@ def main():
                     with gr.Column(scale=1):
                         status_display = gr.HTML(
                             label="Status Display",
-                            value="<div>Ready to start processing...</div>"
+                            value="<div>Ready to start processing...</div>",
+                            padding=True,
                         )
-                        gr.HTML("<div>Progress:</div>")
-                        progress_bar = gr.Progress()
                         batch_status = gr.Textbox(
                             label="Processing Status",
                             interactive=False,
-                            max_lines=10
+                            max_lines=10,
+                            buttons=["copy"],
                         )
                         error_display = gr.Textbox(
                             label="Errors",
                             interactive=False,
                             visible=False
                         )
-            
+
                         with gr.Row():
                             crop_button = gr.Button(
                                 "Start Processing",
@@ -2229,8 +2294,15 @@ def main():
                                 variant="stop",
                                 interactive=False
                             )
-            
+
                         clear_button = gr.Button("Clear Status")
+
+                detection_method.change(
+                    fn=method_visibility,
+                    inputs=detection_method,
+                    outputs=[selected_class, sam_prompt, sam3_confidence, region_mode],
+                    api_visibility="private",
+                )
 
                 def update_ui_status(msg):
                     if msg.startswith("ERROR:"):
@@ -2274,21 +2346,44 @@ def main():
 
                 def start_processing(input_folder, output_folder, aspect_ratios, yolo_folder,
                     save_yolo, batch_size, gpu_ids, overwrite, selected_class,
-                    save_as_png, sam2_prompt, show_debug, skip_no_detection,
-                    padding_value, padding_unit):
+                    save_as_png, sam_prompt, show_debug, skip_no_detection,
+                    padding_value, padding_unit, detection_method, sam3_confidence,
+                    region_mode):
                     try:
                         global debug
                         debug = bool(show_debug)
                         if debug:
                             logging.critical("Debug mode enabled")
-            
+
                         if not input_folder or not os.path.exists(input_folder):
-                            return {
+                            yield {
                                 error_display: gr.update(value="Input folder does not exist", visible=True),
                                 crop_button: gr.update(interactive=True),
                                 stop_button: gr.update(interactive=False),
                                 status_display: gr.update(value="<div>Ready to start processing...</div>")
                             }
+                            return
+
+                        if not output_folder:
+                            yield {
+                                error_display: gr.update(value="Please set an output folder", visible=True),
+                                crop_button: gr.update(interactive=True),
+                                stop_button: gr.update(interactive=False),
+                                status_display: gr.update(value="<div>Ready to start processing...</div>")
+                            }
+                            return
+
+                        if detection_method != DETECTION_YOLO and not (sam_prompt or "").strip():
+                            yield {
+                                error_display: gr.update(
+                                    value=f"{detection_method} needs a text prompt "
+                                          "(e.g. 'person. face.'). Switch to YOLO to use the class list.",
+                                    visible=True),
+                                crop_button: gr.update(interactive=True),
+                                stop_button: gr.update(interactive=False),
+                                status_display: gr.update(value="<div>Ready to start processing...</div>")
+                            }
+                            return
 
                         os.makedirs(output_folder, exist_ok=True)
                         if save_yolo and yolo_folder:
@@ -2297,15 +2392,17 @@ def main():
                         yield {
                             crop_button: gr.update(interactive=False),
                             stop_button: gr.update(interactive=True),
-                            status_display: gr.update(value="<div>Initializing processing...</div>"),
+                            status_display: gr.update(value=f"<div>Initializing {detection_method}...</div>"),
                             error_display: gr.update(visible=False)
                         }
 
                         for status in crop_images(
                             input_folder, output_folder, aspect_ratios, yolo_folder,
                             save_yolo, batch_size, gpu_ids, overwrite, selected_class,
-                            save_as_png, sam2_prompt, debug_mode=show_debug, skip_no_detection=skip_no_detection,
-                            padding_value=padding_value, padding_unit=padding_unit
+                            save_as_png, sam_prompt, debug_mode=show_debug, skip_no_detection=skip_no_detection,
+                            padding_value=padding_value, padding_unit=padding_unit,
+                            detection_method=detection_method, sam3_confidence=sam3_confidence,
+                            region_mode=region_mode
                         ):
                             if isinstance(status, dict):
                                 yield status
@@ -2366,7 +2463,7 @@ def main():
                             stop_button: gr.update(interactive=False),
                             crop_button: gr.update(interactive=True)
                         }
-        
+
                     except Exception as e:
                         yield {
                             status_display: gr.update(
@@ -2384,8 +2481,9 @@ def main():
                         input_folder, output_folder, aspect_ratios,
                         yolo_folder, save_yolo, batch_size, gpu_ids,
                         overwrite_crop, selected_class, save_as_png,
-                        sam2_prompt, debug_checkbox, skip_no_detection,
-                        padding_value, padding_unit
+                        sam_prompt, debug_checkbox, skip_no_detection,
+                        padding_value, padding_unit, detection_method,
+                        sam3_confidence, region_mode
                     ],
                     outputs=[
                         status_display,
@@ -2393,7 +2491,8 @@ def main():
                         error_display,
                         crop_button,
                         stop_button
-                    ]
+                    ],
+                    api_name="crop_images"
                 )
 
                 stop_button.click(
@@ -2405,7 +2504,8 @@ def main():
                         crop_button,
                         error_display
                     ],
-                    show_progress=True
+                    show_progress="minimal",
+                    api_visibility="private"
                 )
 
                 clear_button.click(
@@ -2414,7 +2514,8 @@ def main():
                         status_display,
                         batch_status,
                         error_display
-                    ]
+                    ],
+                    api_visibility="private"
                 )
 
             with gr.Tab("Image Resizer"):
@@ -2429,10 +2530,10 @@ def main():
                 with gr.Row():
                     resize_button = gr.Button("Resize Images", variant="primary")
                     cancel_resize_button = gr.Button("Cancel", variant="stop")
-                resize_output = gr.Textbox(label="Progress", lines=5)
+                resize_output = gr.Textbox(label="Progress", lines=5, buttons=["copy"])
 
-                resize_button.click(resize_images, inputs=[resize_input_folder, resize_output_folder, resize_resolutions, save_png_resize, num_threads_resize, overwrite_resize, no_crop_resize], outputs=resize_output)
-                cancel_resize_button.click(fn=cancel_resizer_handler, inputs=None, outputs=resize_output)
+                resize_button.click(resize_images, inputs=[resize_input_folder, resize_output_folder, resize_resolutions, save_png_resize, num_threads_resize, overwrite_resize, no_crop_resize], outputs=resize_output, api_name="resize_images")
+                cancel_resize_button.click(fn=cancel_resizer_handler, inputs=None, outputs=resize_output, api_visibility="private")
 
             with gr.Tab("Move Low-Res Files"):
                 gr.Markdown("Move low-resolution files between folders")
@@ -2442,52 +2543,75 @@ def main():
                 folder_d = gr.Textbox(label="Folder D (Cropped low-res images)")
                 min_width = gr.Number(label="Minimum Width", value=1536)
                 min_height = gr.Number(label="Minimum Height", value=1536)
-                move_button = gr.Button("Move Low-Res Files")
-                move_output = gr.Textbox(label="Output")
+                move_button = gr.Button("Move Low-Res Files", variant="primary")
+                move_output = gr.Textbox(label="Output", buttons=["copy"])
 
-                move_button.click(move_low_res_files, inputs=[folder_a, folder_b, folder_c, folder_d, min_width, min_height], outputs=move_output)
+                move_button.click(move_low_res_files, inputs=[folder_a, folder_b, folder_c, folder_d, min_width, min_height], outputs=move_output, api_name="move_low_res_files")
 
             with gr.Tab("Rename Files"):
                 gr.Markdown("Rename files in a folder")
                 rename_folder = gr.Textbox(label="Folder Path")
                 start_number = gr.Number(label="Starting Number", value=10001)
-                rename_button = gr.Button("Rename Files")
-                rename_output = gr.Textbox(label="Output")
+                rename_button = gr.Button("Rename Files", variant="primary")
+                rename_output = gr.Textbox(label="Output", buttons=["copy"])
 
-                rename_button.click(rename_files, inputs=[rename_folder, start_number], outputs=rename_output)
+                rename_button.click(rename_files, inputs=[rename_folder, start_number], outputs=rename_output, api_name="rename_files")
 
             with gr.Tab("Extract Faces"):
                 gr.Markdown("""
                     ## Extract Faces
-                    - Extract faces/objects using YOLO object detection or SAM2 segmentation
+                    - Extract faces/objects using YOLO, SAM 3.1 concept prompts, or SAM 2.1 + GroundingDINO
                     - Supports the same detection methods as the Image Cropper
-                    - Choose between YOLO classes or SAM2 prompts for detection
                     - Progress tracking and stop functionality
                 """)
-                
+
                 with gr.Row():
                     with gr.Column(scale=1):
                         extract_input_folder = gr.Textbox(label="Input Folder")
                         extract_output_folder = gr.Textbox(label="Output Folder")
-                        
+
                         with gr.Row():
                             padding = gr.Number(label="Padding (pixels)", value=0,
                                               info="Expand or decrease face area. Positive values expand, negative values decrease.")
                             save_png_extract = gr.Checkbox(label="Save as PNG (default) or JPG", value=True)
-                        
+
+                        extract_detection_method = gr.Radio(
+                            choices=methods,
+                            value=default_method,
+                            label="Detection Method",
+                            info="SAM 3.1 needs a text prompt; YOLO uses the class dropdown.",
+                        )
                         with gr.Row():
                             extract_selected_class = gr.Dropdown(
                                 choices=YOLO_CLASSES,
-                                label="Select Detection Class (YOLO)",
-                                value="person",
-                                interactive=True
+                                label="Detection Class (YOLO)",
+                                value=FACE_MODEL_CHOICE,
+                                interactive=True,
+                                visible=default_method == DETECTION_YOLO,
                             )
-                            extract_sam2_prompt = gr.Textbox(
-                                label="SAM2 Prompt (Leave empty to use YOLO)",
-                                placeholder="e.g.: person. face. (end with periods)",
-                                interactive=True
+                            extract_sam_prompt = gr.Textbox(
+                                label="Text Prompt",
+                                placeholder="e.g.: face. head. (separate concepts with periods)",
+                                value="face.",
+                                interactive=True,
+                                visible=default_method != DETECTION_YOLO,
                             )
-                        
+                        extract_sam3_confidence = gr.Slider(
+                            minimum=0.05,
+                            maximum=0.95,
+                            step=0.05,
+                            value=SAM3_DEFAULT_CONFIDENCE,
+                            label="SAM 3.1 Confidence Threshold",
+                            visible=default_method == DETECTION_SAM3,
+                        )
+                        extract_region_mode = gr.Radio(
+                            choices=REGION_CHOICES,
+                            value=REGION_BEST,
+                            label="Region to extract",
+                            info="Extract the single best match (like YOLO), or every match at once.",
+                            visible=default_method != DETECTION_YOLO,
+                        )
+
                         with gr.Row():
                             num_threads_extract = gr.Slider(minimum=1, maximum=os.cpu_count(), step=1, label="Number of Threads", value=4)
                             extract_gpu_id = gr.Textbox(
@@ -2501,57 +2625,77 @@ def main():
                                 value=False,
                                 interactive=True
                             )
-                    
+
                     with gr.Column(scale=1):
                         extract_status_display = gr.HTML(
                             label="Status Display",
-                            value="<div>Ready to start face extraction...</div>"
+                            value="<div>Ready to start face extraction...</div>",
+                            padding=True,
                         )
-                        extract_output = gr.Textbox(label="Progress", lines=8, interactive=False)
-                        
+                        extract_output = gr.Textbox(label="Progress", lines=8, interactive=False, buttons=["copy"])
+
                         with gr.Row():
                             extract_button = gr.Button("Extract Faces", variant="primary")
                             cancel_faces_button = gr.Button("Cancel", variant="stop")
-                        
+
                         clear_extract_button = gr.Button("Clear Status")
 
-                def start_face_extraction(extract_input_folder, extract_output_folder, padding, save_png_extract, 
-                                        num_threads_extract, extract_selected_class, extract_sam2_prompt, 
-                                        extract_gpu_id, extract_debug_checkbox):
+                extract_detection_method.change(
+                    fn=method_visibility,
+                    inputs=extract_detection_method,
+                    outputs=[extract_selected_class, extract_sam_prompt,
+                             extract_sam3_confidence, extract_region_mode],
+                    api_visibility="private",
+                )
+
+                def start_face_extraction(extract_input_folder, extract_output_folder, padding, save_png_extract,
+                                        num_threads_extract, extract_selected_class, extract_sam_prompt,
+                                        extract_gpu_id, extract_debug_checkbox, extract_detection_method,
+                                        extract_sam3_confidence, extract_region_mode):
                     try:
                         if not extract_input_folder or not os.path.exists(extract_input_folder):
-                            return {
+                            yield {
                                 extract_output: "Input folder does not exist",
                                 extract_status_display: gr.update(value="<div style='color: red;'>Input folder does not exist</div>")
                             }
-                        
+                            return
+
+                        if extract_detection_method != DETECTION_YOLO and not (extract_sam_prompt or "").strip():
+                            yield {
+                                extract_output: f"{extract_detection_method} needs a text prompt (e.g. 'face.').",
+                                extract_status_display: gr.update(
+                                    value=f"<div style='color: red;'>{extract_detection_method} needs a text prompt</div>")
+                            }
+                            return
+
                         os.makedirs(extract_output_folder, exist_ok=True)
                         device = f"cuda:{extract_gpu_id}" if extract_gpu_id else "cuda:0"
-                        
+
                         yield {
-                            extract_status_display: gr.update(value="<div>Initializing face extraction...</div>"),
+                            extract_status_display: gr.update(value=f"<div>Initializing {extract_detection_method}...</div>"),
                             extract_output: "Starting face extraction...",
                             extract_button: gr.update(interactive=False),
                             cancel_faces_button: gr.update(interactive=True)
                         }
-                        
+
                         for status in extract_faces_enhanced(
                             extract_input_folder, extract_output_folder, padding, save_png_extract,
-                            num_threads_extract, extract_selected_class, extract_sam2_prompt,
-                            device, extract_debug_checkbox
+                            num_threads_extract, extract_selected_class, extract_sam_prompt,
+                            device, extract_debug_checkbox, extract_detection_method,
+                            extract_sam3_confidence, extract_region_mode
                         ):
                             yield {
                                 extract_output: status,
                                 extract_status_display: gr.update(value=f"<div>{status}</div>")
                             }
-                        
+
                         yield {
                             extract_status_display: gr.update(value="<div style='color: green;'>Face extraction completed successfully</div>"),
                             extract_output: "Face extraction completed successfully",
                             extract_button: gr.update(interactive=True),
                             cancel_faces_button: gr.update(interactive=False)
                         }
-                        
+
                     except Exception as e:
                         yield {
                             extract_status_display: gr.update(value=f"<div style='color: red;'>Error: {str(e)}</div>"),
@@ -2587,26 +2731,30 @@ def main():
                     fn=start_face_extraction,
                     inputs=[
                         extract_input_folder, extract_output_folder, padding, save_png_extract,
-                        num_threads_extract, extract_selected_class, extract_sam2_prompt,
-                        extract_gpu_id, extract_debug_checkbox
+                        num_threads_extract, extract_selected_class, extract_sam_prompt,
+                        extract_gpu_id, extract_debug_checkbox, extract_detection_method,
+                        extract_sam3_confidence, extract_region_mode
                     ],
                     outputs=[
                         extract_status_display, extract_output, extract_button, cancel_faces_button
-                    ]
+                    ],
+                    api_name="extract_faces"
                 )
-                
+
                 cancel_faces_button.click(
                     fn=stop_face_extraction,
                     outputs=[
                         extract_status_display, extract_output, extract_button, cancel_faces_button
-                    ]
+                    ],
+                    api_visibility="private"
                 )
-                
+
                 clear_extract_button.click(
                     fn=clear_extract_status,
                     outputs=[
                         extract_status_display, extract_output
-                    ]
+                    ],
+                    api_visibility="private"
                 )
 
             with gr.Tab("Find Duplicates"):
@@ -2692,7 +2840,7 @@ def main():
                         with gr.Row():
                             find_dup_button = gr.Button("Find Duplicates", variant="primary")
                             cancel_duplicates_button = gr.Button("Cancel", variant="stop")
-                        find_dup_output = gr.Textbox(label="Output", lines=5)
+                        find_dup_output = gr.Textbox(label="Output", lines=5, buttons=["copy"])
 
                 def find_duplicates_wrapper(*args):
                     try:
@@ -2751,7 +2899,7 @@ def main():
                         return f"Error in duplicate detection: {str(e)}"
 
                 find_dup_button.click(
-                    fn=lambda *args: find_duplicates_wrapper(*args),
+                    fn=find_duplicates_wrapper,
                     inputs=[dup_source_folder,
                         dup_dest_folder,
                         move_duplicates,
@@ -2765,9 +2913,10 @@ def main():
                         default_cutoff_kaze,
                         num_threads_duplicates
                     ],
-                    outputs=find_dup_output
+                    outputs=find_dup_output,
+                    api_name="find_duplicates"
                 )
-                cancel_duplicates_button.click(fn=cancel_duplicates_handler, inputs=None, outputs=find_dup_output)
+                cancel_duplicates_button.click(fn=cancel_duplicates_handler, inputs=None, outputs=find_dup_output, api_visibility="private")
 
             with gr.Tab("Generate Tiled Images"):
                 gr.Markdown("Generate Tiled Images: Split input images into tiled segments using a grid strategy. The grid count must be a perfect square (e.g., 4, 9, 16). Specify the desired tile resolution (for example, 1024x1024). Each tile is cropped with overlapping regions based on the original image dimensions.")
@@ -2785,12 +2934,19 @@ def main():
                 with gr.Row():
                     generate_tiled_button = gr.Button("Generate Tiled Images", variant="primary")
                     cancel_tiled_button = gr.Button("Cancel", variant="stop")
-                tiled_output = gr.Textbox(label="Progress", lines=8)
+                tiled_output = gr.Textbox(label="Progress", lines=8, buttons=["copy"])
 
-                generate_tiled_button.click(fn=generate_tiled_images, inputs=[tiled_input_folder, tiled_output_folder, grid_count_input, tile_resolution, save_tiled_png, jpeg_quality_slider, num_threads_tiled, overwrite_tiled], outputs=tiled_output)
-                cancel_tiled_button.click(fn=cancel_tiled_handler, inputs=None, outputs=tiled_output)
+                generate_tiled_button.click(fn=generate_tiled_images, inputs=[tiled_input_folder, tiled_output_folder, grid_count_input, tile_resolution, save_tiled_png, jpeg_quality_slider, num_threads_tiled, overwrite_tiled], outputs=tiled_output, api_name="generate_tiled_images")
+                cancel_tiled_button.click(fn=cancel_tiled_handler, inputs=None, outputs=tiled_output, api_visibility="private")
 
-    demo.launch(share=args.share, inbrowser=True)
+    # Gradio 6: theme/css belong to launch(), not to the Blocks constructor.
+    demo.launch(
+        share=args.share,
+        inbrowser=not args.no_browser,
+        server_port=args.server_port,
+        server_name=args.server_name,
+        theme=gr.themes.Ocean(),
+    )
 
 if __name__ == "__main__":
     main()
