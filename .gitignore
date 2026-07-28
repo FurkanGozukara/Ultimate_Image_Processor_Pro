@@ -9,3 +9,9 @@ sha256_cache.json
 verified_files_cache.json
 __pycache__/
 *.py[cod]
+
+# --- V30 layout ---
+user_presets/
+reports/
+.cache/
+uipp_testbed/

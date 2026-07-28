@@ -1,3 +1,5 @@
+import logging
+
 from transformers import AutoTokenizer, BertModel, BertTokenizer, RobertaModel, RobertaTokenizerFast
 import os
 
@@ -14,7 +16,9 @@ def get_tokenlizer(text_encoder_type):
             raise ValueError(
                 "Unknown type of text_encoder_type: {}".format(type(text_encoder_type))
             )
-    print("final text_encoder_type: {}".format(text_encoder_type))
+    # Informational only; routed through logging so the app can keep the
+    # console focused on progress instead of model plumbing.
+    logging.getLogger(__name__).debug("text encoder: %s", text_encoder_type)
 
     tokenizer = AutoTokenizer.from_pretrained(text_encoder_type)
     return tokenizer
