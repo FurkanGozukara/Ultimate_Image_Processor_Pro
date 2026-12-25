@@ -1,3 +1,77 @@
+<!-- SECOURSES:START -->
+<div align="center">
+
+# Ultimate Image Processor Pro: Batch Crop, Resize and Mask With SAM 3.1
+
+**Prepare LoRA training images in bulk: find the subject with a text prompt, crop to any aspect ratio, resize, cut masks and remove duplicates on your own GPU.**
+
+<a href="https://www.patreon.com/posts/120352012"><img src="https://img.shields.io/badge/Patreon-Get%20the%20files-F96854?style=for-the-badge&amp;logo=patreon&amp;logoColor=white" alt="Ultimate Image Processing App: 1-Click Batch Cropping, SAM 3.1 Masking"></a>
+<a href="https://furkangozukara.com/apps/ultimate-image-processing-app-1-click-batch-cropping-sam-3-1-masking/"><img src="https://img.shields.io/badge/Guide-furkangozukara.com-0EA5E9?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Guide on furkangozukara.com"></a>
+<a href="https://www.youtube.com/@SECourses"><img src="https://img.shields.io/badge/YouTube-SECourses-C50C0C?style=for-the-badge&amp;logo=youtube&amp;logoColor=white" alt="SECourses video tutorial on YouTube"></a>
+<a href="https://discord.com/servers/software-engineering-courses-secourses-772774097734074388"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="SECourses Discord community"></a>
+
+</div>
+
+> [!IMPORTANT]
+> **Made for SECourses Patreon members.** Get the 1-click installer, the files and every update from this Patreon post: **[Ultimate Image Processing App: 1-Click Batch Cropping, SAM 3.1 Masking](https://www.patreon.com/posts/120352012)**
+>
+> Not a member, or want to use it in another way? Ask me through [the About page of furkangozukara.com](https://furkangozukara.com/about/).
+
+A training set is only as good as its photos. Ultimate Image Processor Pro takes a folder of raw pictures, finds the person or object you name and saves clean crops in the exact shapes your trainer needs.
+
+It has nine tabs, and each one can read the output of the tab before it. The Patreon post contains the installers, which also download the detection models.
+
+## What you get
+
+- Subject crops with SAM 3.1, YOLO or SAM 2.1 with GroundingDINO
+- Several aspect ratios in one run; the subject is never squashed or cut
+- Masks and segmentation from a plain word such as `person` or `red car`
+- Face and object extraction, exact-size resizing and tiling
+- Duplicate finder, low-resolution filter and batch renaming
+- Presets that remember every control in the app
+- A Stop button that keeps the files already written
+
+## 📖 Guides on furkangozukara.com
+
+- [Ultimate Image Processing App: 1-Click Batch Cropping, SAM 3.1 Masking](https://furkangozukara.com/apps/ultimate-image-processing-app-1-click-batch-cropping-sam-3-1-masking/): Ultimate Image Processing Premium turns raw photo folders into training-ready datasets with nine tools, from SAM 3.1 cropping to duplicate removal.
+- [Captioning, Dataset and Image Processing Tools](https://furkangozukara.com/topics/dataset-tools/): Prepare training data and process images: JoyCaption and Qwen VL captioners, caption editor, batch cropping and resizing, similarity sorting, duplicate finder and class image datasets.
+- [Image Captioning for LoRA Training: Qwen3-VL vs JoyCaption](https://furkangozukara.com/guides/image-captioning-for-lora-training/): When a trigger word beat captions in our trainings, a CPU-tested free batch captioner, Qwen3-VL vs JoyCaption captions side by side, and Ideogram 4 JSON.
+- [Kohya FLUX LoRA Training Best Settings and Configs by VRAM](https://furkangozukara.com/guides/kohya-flux-lora-training-settings-vram/): Kohya FLUX LoRA training best settings by VRAM. Pick the ready config for 4 GB to 48 GB GPUs, use FP8 Scaled and block swap, and choose FLUX Dev, Krea or SRPO.
+- [LoRA Training & AI Model Fine Tuning 2027: Train Your Own AI](https://furkangozukara.com/courses/lora-training-and-ai-model-fine-tuning-2027-train-your-own-ai/): Fine-tune FLUX, Qwen Image, Wan 2.2, SDXL, Z-Image, LTX, Krea 2: LoRA & DoRA for AI image generation and video.
+
+## 🧩 Related SECourses apps and posts
+
+- **[Ultimate Image Processing App Released: Batch Crop, Resize & SAM 3.1](https://www.patreon.com/posts/120353641)**: Ultimate Image Processing Premium by SECourses turns a folder of raw photos into a clean, framed training dataset with nine tools, including SAM 3.1 cropping. ([guide](https://furkangozukara.com/apps/ultimate-image-processing-app-released-batch-crop-resize-sam-3-1/))
+- **[Musubi Tuner App: 1-Click LoRA & Fine-Tune Training With 435 Presets](https://www.patreon.com/posts/137551634)**: SECourses Musubi Tuner trains LoRAs and full fine-tunes of Qwen Image, Wan 2.2, FLUX 2, Z Image and LTX 2.3 on Windows or cloud GPUs with 435 ready presets. ([guide](https://furkangozukara.com/apps/musubi-tuner-app-1-click-lora-fine-tune-training-with-435-presets/))
+- **[Ultimate Image Captioner Pro: Qwen3 VL & JoyCaption JSON Captioning](https://www.patreon.com/posts/162527725)**: Ultimate Image Captioner Pro writes JSON and text captions with Qwen3 VL 8B Instruct and Joy Caption models for Ideogram 4 JSON prompting and training. ([guide](https://furkangozukara.com/apps/ultimate-image-captioner-pro-qwen3-vl-joycaption-json-captioning/))
+- **[Perfect Quality Training Image Dataset for FLUX, SD 3.5, SDXL & SD 1.5](https://www.patreon.com/posts/114972274)**: Example model training dataset of 28 maximum-quality 1024x1024 images, prepared to learn and test training, sized for the FLUX batch size 7 config. ([guide](https://furkangozukara.com/apps/perfect-quality-training-image-dataset-for-flux-sd-3-5-sdxl-sd-1-5/))
+
+## ❓ Questions and answers
+
+**Where is the download for Ultimate Image Processor Pro?**
+
+In the [Ultimate Image Processing App post on Patreon](https://www.patreon.com/posts/120352012), for Windows, RunPod, SimplePod, Massed Compute and Linux.
+
+**How do I crop many photos around a person automatically?**
+
+Open the Image Cropper, choose SAM 3.1, type `person`, enter your aspect ratios and start. Our [Krea 2 training video](https://www.youtube.com/watch?v=NMpPYpA0Vso) uses the app this way on a set of phone photos.
+
+**Does cropping lower the image quality?**
+
+The cropper saves the original pixels and does not upscale. Scaling is a separate choice, best done in the Image Resizer tab.
+
+**Which detection engine should I use?**
+
+SAM 3.1 is the default and understands free text. YOLO is the fastest when your subject is one of its 80 known classes or a face.
+
+## 🔗 SECourses links
+
+[Patreon](https://www.patreon.com/c/SECourses) · [furkangozukara.com](https://furkangozukara.com/) · [YouTube](https://www.youtube.com/@SECourses) · [Discord](https://discord.com/servers/software-engineering-courses-secourses-772774097734074388) · [Stable Diffusion and generative AI hub](https://github.com/FurkanGozukara/Stable-Diffusion) · [About Dr. Furkan Gözükara](https://furkangozukara.com/about/)
+
+---
+
+<!-- SECOURSES:END -->
+
 # Ultimate Image Processing Toolkit by SECourses
 
 ## Installers and APP is shared here with instructions : https://www.patreon.com/posts/120352012
